@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-11-29-metrics-monitoring"><time datetime="2026-11-29">2026-11-29</time><span>Metrics monitoring: queue the writes, roll up the old points</span></a></li>
         <li><a href="#2026-11-28-reviews-ratings"><time datetime="2026-11-28">2026-11-28</time><span>Reviews and ratings: cache the page, keep a running sum</span></a></li>
         <li><a href="#2026-11-27-live-scores"><time datetime="2026-11-27">2026-11-27</time><span>Live scores: push over one-way streams, number every update</span></a></li>
         <li><a href="#2026-11-26-webhook-delivery"><time datetime="2026-11-26">2026-11-26</time><span>Webhook delivery: queue the sends, retry with growing waits</span></a></li>
@@ -460,6 +461,263 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-11-29-metrics-monitoring" data-topic="Metrics monitoring" data-domain="Write-heavy logging" data-date="2026-11-29" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Write-heavy logging</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-11-29">29 Nov 2026</time>
+          <span class="read"><span class="read-time">5</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design a metrics monitoring system</h2>
+        <p class="lede">Your team runs 1,000 servers. Each reports its CPU use every few seconds, and you want a chart of the last hour and an email when CPU stays too high. The hard part is the nonstop stream of tiny writes.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-11-29-metrics-monitoring-sec-functional">Features</a>
+          <a href="#2026-11-29-metrics-monitoring-sec-nonfunctional">Qualities</a>
+          <a href="#2026-11-29-metrics-monitoring-sec-entities">Entities</a>
+          <a href="#2026-11-29-metrics-monitoring-sec-api">API</a>
+          <a href="#2026-11-29-metrics-monitoring-sec-hld">Design</a>
+          <a href="#2026-11-29-metrics-monitoring-sec-deepdives">Deep dives</a>
+          <a href="#2026-11-29-metrics-monitoring-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">7 terms used below</span></summary>
+          <dl>
+            <div><dt>Series</dt><dd>One metric on one machine, like cpu on web-1. Its points over time form a line on a chart.</dd></div>
+            <div><dt>Index</dt><dd>A sorted lookup list, like a book's index. It finds matching rows without reading the whole table.</dd></div>
+            <div><dt>Queue</dt><dd>A line of messages waiting to be handled. The sender drops one in and moves on; a worker takes it out later.</dd></div>
+            <div><dt>Worker</dt><dd>A background program that takes jobs off a queue and does them, away from the user's request.</dd></div>
+            <div><dt>Rollups</dt><dd>Summary rows, such as one row per minute, that replace many raw points.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database. It takes over if the main one fails.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-11-29-metrics-monitoring-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Machines report named numbers (cpu = 72 on web-1) with a time.</li>
+            <li>Draw one metric over a time range.</li>
+            <li>Get an email when a metric stays above a limit for some minutes.</li>
+          </ul>
+          <p class="out">Out of scope: logs, traces, dashboards, sign-in.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-11-29-metrics-monitoring-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Heavy, steady writes.</strong> Writes far outnumber reads.</li>
+            <li><strong>Fast charts.</strong> Nobody waits on a chart during an outage.</li>
+            <li><strong>Small storage.</strong> Points pile up by the billion.</li>
+            <li><strong>Timely alerts.</strong> A minute late is fine; an hour is not.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-11-29-metrics-monitoring-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Data point:</strong> which series, the time and the value.</li>
+            <li><strong>Alert rule:</strong> the metric, the limit, how many minutes, and who to email.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-11-29-metrics-monitoring-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/metrics</code></div>
+              <p>Send a batch of up to 1,000 points. 202 Accepted, not 201, because saving happens a moment later. 400 for a bad batch, 413 for too many points, 429 for a sender that is too fast.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "points": [ { "name": "cpu",
+  "tags": { "host": "web-1" },
+  "time": "2026-11-29T09:00:10Z",
+  "value": 72.5 } ] }</pre></div>
+                <div><span class="io-l">Response 202 Accepted</span><pre>{ "accepted": 1 }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/metrics/query?name=cpu&amp;host=web-1&amp;from=...&amp;to=...</code></div>
+              <p>The points of one series in a time range. Longer ranges come back coarser.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "step_seconds": 60,
+  "points": [ ["2026-11-29T09:00:00Z", 71.2] ] }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method put">PUT</span><code>/alerts/{name}</code></div>
+              <p>Create or replace a rule. 201 Created the first time, 200 OK after.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "metric": "cpu", "limit": 90,
+  "minutes": 5, "email": "team@example.com" }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "name": "cpu-high" }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-11-29-metrics-monitoring-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 1,000 machines each report 100 metrics every 10 seconds. That is 10,000 points a second, about 860 million a day, or roughly 14 GB at 16 bytes a point. Servers are identical, keep no data, and sit behind a load balancer.</p>
+            <h4>1. Report points</h4>
+            <p>Each <dfn class="term" title="One metric on one machine, like cpu on web-1. Its points over time form a line on a chart.">series</dfn> gets a series_id from a sequence the first time it appears. Every point is one row in a points table. An <dfn class="term" title="A sorted lookup list, like a book's index. It finds matching rows without reading the whole table.">index</dfn> on (series_id, time) keeps one series' points together, in time order.</p>
+            <h4>2. Draw a chart</h4>
+            <p>Find the series_id, then read its rows between from and to: one short scan.</p>
+            <h4>3. Send alerts</h4>
+            <p>Save each rule in alert_rules. Once a minute, the alert service reads every rule's last few minutes of points. If all are over the limit and the rule is not already firing, it asks for an email.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Tables: series, points, alert_rules (rollups come in the second dive)</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>series.series_id</td><td>bigint</td><td>primary key, from a sequence</td></tr>
+                  <tr><td>series.name, tags</td><td>text, json</td><td>unique together: cpu + host web-1</td></tr>
+                  <tr><td>points.series_id, time</td><td>bigint, time</td><td>primary key together: the chart query</td></tr>
+                  <tr><td>points.value</td><td>double</td><td>the reading</td></tr>
+                  <tr><td>alert_rules.name</td><td>text</td><td>primary key</td></tr>
+                  <tr><td>alert_rules.metric, limit, minutes, email, firing</td><td>text, double, int, text, bool</td><td>firing stops repeat emails</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple metrics design. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 270" role="img" aria-labelledby="2026-11-29-metrics-monitoring-d1-t 2026-11-29-metrics-monitoring-d1-d">
+                <title id="2026-11-29-metrics-monitoring-d1-t">Simple metrics design</title>
+                <desc id="2026-11-29-metrics-monitoring-d1-d">The client sends points and chart requests to one metrics server. The server saves points, reads time ranges and checks alert rules in the database. A sign shows the two tables.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="58" width="80" height="60"/><text class="d-text" x="50" y="88" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 88H200"/><path class="d-arrow" d="M194 82L202 88L194 94Z"/><path class="d-arrow" d="M96 82L88 88L96 94Z"/><text class="d-label" style="--i:1" x="145" y="76" text-anchor="middle">POST / GET</text>
+<g class="d-node cmd" style="--i:2"><rect x="200" y="30" width="200" height="116"/><text class="d-text" x="300" y="60" text-anchor="middle">Metrics server</text><text class="d-item" x="212" y="86">- save each point</text><text class="d-item" x="212" y="106">- read a time range</text><text class="d-item" x="212" y="126">- check alert rules</text></g>
+<path class="d-edge" style="--i:3" d="M400 88H560"/><path class="d-arrow" d="M554 82L562 88L554 94Z"/><path class="d-arrow" d="M406 82L398 88L406 94Z"/><text class="d-label" style="--i:3" x="480" y="76" text-anchor="middle">save / read</text>
+<g class="d-node chest" style="--i:3"><rect x="560" y="56" width="190" height="64"/><text class="d-text" x="655" y="86" text-anchor="middle">Database</text><text class="d-sub" x="655" y="106" text-anchor="middle">one machine</text></g>
+<path class="d-line" style="--i:3" d="M655 120V150"/>
+<g class="d-note" style="--i:3"><rect x="520" y="150" width="230" height="92"/><text class="d-note-t" x="532" y="170">database tables</text><text class="d-mono" x="532" y="192">points  series+time PK</text><text class="d-mono" x="532" y="210">  value</text><text class="d-mono" x="532" y="228">alert_rules  name PK</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 88H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;0.38;0.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M90 88H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = reporting a point, cyan = reading a chart. Every point is its own insert, which is too much at 10,000 a second.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why key points by (series_id, time)?</strong> A chart always asks for one series over a time range. Keeping those rows side by side turns it into one continuous read.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-11-29-metrics-monitoring-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we absorb 10,000 writes a second?</h4>
+            <p>Machines report on the same beat, so writes arrive in bursts.</p>
+            <ol class="options">
+              <li><strong>Insert every point on arrival.</strong> Simple, but slow, and a burst can topple it.</li>
+              <li class="pick"><strong>Queue, then bulk insert.</strong><span class="pick-tag">Pick</span> Far fewer, bigger writes; points show up seconds later.</li>
+              <li><strong>Spread points over many databases.</strong> Scales furthest, but much more to run.</li>
+            </ol>
+            <p>The collector checks the batch, drops it on a <dfn class="term" title="A line of messages waiting to be handled. The sender drops one in and moves on; a worker takes it out later.">queue</dfn> and answers 202 at once. A <dfn class="term" title="A background program that takes jobs off a queue and does them, away from the user's request.">worker</dfn> takes 500 points at a time and does one bulk insert, so 10,000 points a second becomes about 20 inserts a second. If the queue is down, the collector answers 503 and the sender retries; a short gap in a chart is acceptable.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we keep charts fast and storage small?</h4>
+            <p>A 30-day chart from raw points reads 259,200 rows, and 14 GB a day adds up quickly.</p>
+            <ol class="options">
+              <li><strong>Keep every raw point.</strong> Exact, but slow and costly.</li>
+              <li class="pick"><strong>Add <dfn class="term" title="Summary rows, such as one row per minute, that replace many raw points.">rollups</dfn>, delete old raw.</strong><span class="pick-tag">Pick</span> Charts read few rows; old detail is lost.</li>
+              <li><strong>Cache every chart.</strong> Fast repeats, but each rolling range is a new question.</li>
+            </ol>
+            <p>The writer also adds each batch into one row per series per minute (count, sum, max); average is sum divided by count. Raw points live 2 days, rollups 90. The query service reads raw points for ranges up to 6 hours and rollups beyond, so 30 days is 43,200 rows. Splitting tables by day lets cleanup drop a whole day at once.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added a queue, a writer and rollups. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> splits traffic by path into three services, because their loads differ: the collector takes 10,000 points a second, the query service serves people, and the alert service runs once a minute. One can fail without stopping the others. Email is slow, so the alert service only queues it. A <dfn class="term" title="A live copy of a database. It takes over if the main one fails.">replica</dfn> takes over if the primary fails.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-11-29-metrics-monitoring-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final metrics design. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 1090" role="img" aria-labelledby="2026-11-29-metrics-monitoring-d2-t 2026-11-29-metrics-monitoring-d2-d">
+                <title id="2026-11-29-metrics-monitoring-d2-t">Final metrics design</title>
+                <desc id="2026-11-29-metrics-monitoring-d2-d">The client talks to an API gateway. POST metrics goes to the collector, which queues the batch. The writer worker pulls batches and inserts them into the primary database. GET query goes to the query service, which reads points from the primary. PUT alerts goes to the alert service, which saves rules, checks recent points each minute and queues an email. The email worker takes alerts from the queue and sends them through an email service. Signs show the tables and messages.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="395" width="80" height="60"/><text class="d-text" x="50" y="425" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 425H110"/><path class="d-arrow" d="M104 419L112 425L104 431Z"/><path class="d-arrow" d="M96 419L88 425L96 431Z"/>
+<g class="d-node" style="--i:1"><rect x="110" y="40" width="110" height="770"/><text class="d-text" x="165" y="415" text-anchor="middle">API</text><text class="d-text" x="165" y="433" text-anchor="middle">gateway</text><text class="d-item" x="118" y="461">- one door</text><text class="d-item" x="118" y="481">- by path</text></g>
+<path class="d-edge" style="--i:2" d="M220 88H340"/><path class="d-arrow" d="M334 82L342 88L334 94Z"/><path class="d-arrow" d="M226 82L218 88L226 94Z"/><text class="d-label" style="--i:2" x="280" y="78" text-anchor="middle">POST metrics</text>
+<g class="d-node cmd" style="--i:3"><rect x="340" y="40" width="180" height="96"/><text class="d-text" x="430" y="70" text-anchor="middle">Collector</text><text class="d-item" x="352" y="96">- check the batch</text><text class="d-item" x="352" y="116">- queue it, reply 202</text></g>
+<path class="d-edge" style="--i:4" d="M430 136V186"/><path class="d-arrow" d="M424 180L430 188L436 180Z"/><text class="d-label" style="--i:4" x="440" y="166" text-anchor="start">enqueue</text>
+<g class="d-node furnace" style="--i:4"><rect x="340" y="186" width="180" height="60"/><text class="d-text" x="430" y="216" text-anchor="middle">Queue</text><text class="d-sub" x="430" y="236" text-anchor="middle">metric batches</text></g>
+<path class="d-line" style="--i:4" d="M520 216H590"/>
+<g class="d-note" style="--i:4"><rect x="590" y="169" width="160" height="92"/><text class="d-note-t" x="602" y="189">queue message</text><text class="d-mono" x="602" y="211">point: name, tags,</text><text class="d-mono" x="602" y="229">  time, value</text><text class="d-mono" x="602" y="247">500 per batch</text></g>
+<path class="d-edge" style="--i:5" d="M430 246V296"/><path class="d-arrow" d="M424 290L430 298L436 290Z"/><text class="d-label" style="--i:5" x="440" y="276" text-anchor="start">pull batch</text>
+<g class="d-node furnace" style="--i:5"><rect x="340" y="296" width="180" height="96"/><text class="d-text" x="430" y="326" text-anchor="middle">Writer worker</text><text class="d-item" x="352" y="352">- take 500 points</text><text class="d-item" x="352" y="372">- insert, add to rollups</text></g>
+<path class="d-edge" style="--i:6" d="M520 344H590"/><path class="d-arrow" d="M584 338L592 344L584 350Z"/><text class="d-label" style="--i:6" x="555" y="334" text-anchor="middle">insert</text>
+<g class="d-node chest" style="--i:6"><rect x="590" y="296" width="160" height="504"/><text class="d-text" x="670" y="326" text-anchor="middle">Primary DB</text><text class="d-sub" x="670" y="346" text-anchor="middle">replica takes over</text></g>
+<g class="d-note" style="--i:6"><rect x="335" y="412" width="200" height="146"/><text class="d-note-t" x="347" y="432">database tables</text><text class="d-mono" x="347" y="454">series  id PK, name, tags</text><text class="d-mono" x="347" y="472">points  series_id+time PK</text><text class="d-mono" x="347" y="490">  value</text><text class="d-mono" x="347" y="508">rollups  series_id+minute</text><text class="d-mono" x="347" y="526">  count, sum, max</text><text class="d-mono" x="347" y="544">alert_rules  name PK</text></g>
+<path class="d-line" style="--i:6" d="M535 485H590"/>
+<path class="d-edge accent" style="--i:7" d="M220 626H340"/><path class="d-arrow accent" d="M334 620L342 626L334 632Z"/><path class="d-arrow accent" d="M226 620L218 626L226 632Z"/><text class="d-label" style="--i:7" x="280" y="616" text-anchor="middle">GET query</text>
+<g class="d-node cmd" style="--i:7"><rect x="340" y="578" width="180" height="96"/><text class="d-text" x="430" y="608" text-anchor="middle">Query service</text><text class="d-item" x="352" y="634">- pick raw or rollups</text><text class="d-item" x="352" y="654">- return the points</text></g>
+<path class="d-edge accent" style="--i:8" d="M520 626H590"/><path class="d-arrow accent" d="M584 620L592 626L584 632Z"/><path class="d-arrow accent" d="M526 620L518 626L526 632Z"/><text class="d-label" style="--i:8" x="555" y="616" text-anchor="middle">points</text>
+<path class="d-edge" style="--i:9" d="M220 770H340"/><path class="d-arrow" d="M334 764L342 770L334 776Z"/><path class="d-arrow" d="M226 764L218 770L226 776Z"/><text class="d-label" style="--i:9" x="280" y="760" text-anchor="middle">PUT alerts</text>
+<g class="d-node cmd" style="--i:9"><rect x="340" y="724" width="180" height="136"/><text class="d-text" x="430" y="754" text-anchor="middle">Alert service</text><text class="d-item" x="352" y="780">- save alert rules</text><text class="d-item" x="352" y="800">- each minute, check</text><text class="d-item" x="352" y="820">  the last N minutes</text><text class="d-item" x="352" y="840">- queue an email</text></g>
+<path class="d-edge" style="--i:10" d="M520 770H590"/><path class="d-arrow" d="M584 764L592 770L584 776Z"/><path class="d-arrow" d="M526 764L518 770L526 776Z"/><text class="d-label" style="--i:10" x="555" y="760" text-anchor="middle">rules</text><text class="d-label" style="--i:10" x="555" y="792" text-anchor="middle">points</text>
+<path class="d-edge" style="--i:11" d="M520 845H590"/><path class="d-arrow" d="M584 839L592 845L584 851Z"/><text class="d-label" style="--i:11" x="555" y="835" text-anchor="middle">alert</text>
+<g class="d-node furnace" style="--i:11"><rect x="590" y="830" width="160" height="80"/><text class="d-text" x="670" y="860" text-anchor="middle">Email queue</text><text class="d-sub" x="670" y="880" text-anchor="middle">alerts to send</text></g>
+<path class="d-line" style="--i:11" d="M670 910V926"/>
+<g class="d-note" style="--i:11"><rect x="590" y="926" width="160" height="92"/><text class="d-note-t" x="602" y="946">email message</text><text class="d-mono" x="602" y="968">to: the rule email</text><text class="d-mono" x="602" y="986">metric and value</text><text class="d-mono" x="602" y="1004">one per alert</text></g>
+<path class="d-edge" style="--i:12" d="M590 900H520"/><path class="d-arrow" d="M526 894L518 900L526 906Z"/><text class="d-label" style="--i:12" x="555" y="890" text-anchor="middle">pull</text>
+<g class="d-node furnace" style="--i:12"><rect x="340" y="880" width="180" height="96"/><text class="d-text" x="430" y="910" text-anchor="middle">Email worker</text><text class="d-item" x="352" y="936">- take one alert</text><text class="d-item" x="352" y="956">- send the email</text></g>
+<path class="d-edge" style="--i:13" d="M430 976V1010"/><path class="d-arrow" d="M424 1004L430 1012L436 1004Z"/><text class="d-label" style="--i:13" x="440" y="998" text-anchor="start">send</text>
+<g class="d-node" style="--i:13"><rect x="340" y="1010" width="180" height="60"/><text class="d-text" x="430" y="1040" text-anchor="middle">Email service</text><text class="d-sub" x="430" y="1060" text-anchor="middle">outside provider</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.3;1" calcMode="linear" path="M90 425H165V88H430V344H590"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;0.28;0.3;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.33;0.6;1" calcMode="linear" path="M90 425H165V626H590"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.33;0.34;0.59;0.6;1"/></rect>
+<rect class="d-packet red" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.66;0.92;1" calcMode="linear" path="M590 770H430V845H590"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.66;0.67;0.91;0.92;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = a point being reported: checked, queued, then bulk-inserted by the writer. Cyan = drawing a chart. Red = the minute check: the alert service reads recent points and queues an email for the worker to send.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Split the points table across databases by series_id once one machine cannot keep up.</li>
+              <li>Hourly rollups for year-long charts.</li>
+              <li>A cache for dashboards that many people open together.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-11-29-metrics-monitoring-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>Push or pull?</dt><dd>Machines can push, as here, or a collector can pull from each on a timer. Pulling makes a dead machine easy to spot.</dd></div>
+            <div><dt>What if a machine dies and sends nothing?</dt><dd>Silence never crosses a limit, so add a "no points for 5 minutes" rule.</dd></div>
+            <div><dt>What if a point arrives late?</dt><dd>The writer uses the point's own time, and adding to the minute row fixes the rollup.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Inserting every point one by one straight from the request.</li>
+            <li>Drawing 30-day charts from raw points.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Say the write rate first. The queue, batching and rollups all follow from it.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>The numbers, retention times and 6-hour cutoff are assumptions. A purpose-built time-series database is also a valid answer.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; Alex Xu, <em>System Design Interview Volume 2</em>, metrics monitoring chapter; <a href="https://prometheus.io/docs/concepts/data_model/">Prometheus documentation, data model</a>; Martin Kleppmann, <em>Designing Data-Intensive Applications</em>. This is a common approach, not a claim about any company's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-11-28-reviews-ratings" data-topic="Reviews and ratings" data-domain="Read-heavy lookup" data-date="2026-11-28" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
