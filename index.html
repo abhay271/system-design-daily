@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-11-30-message-queue"><time datetime="2026-11-30">2026-11-30</time><span>Message queue: an append-only log, copied and split by key</span></a></li>
         <li><a href="#2026-11-29-metrics-monitoring"><time datetime="2026-11-29">2026-11-29</time><span>Metrics monitoring: queue the writes, roll up the old points</span></a></li>
         <li><a href="#2026-11-28-reviews-ratings"><time datetime="2026-11-28">2026-11-28</time><span>Reviews and ratings: cache the page, keep a running sum</span></a></li>
         <li><a href="#2026-11-27-live-scores"><time datetime="2026-11-27">2026-11-27</time><span>Live scores: push over one-way streams, number every update</span></a></li>
@@ -461,6 +462,254 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-11-30-message-queue" data-topic="Message queue" data-domain="Queues &amp; async jobs" data-date="2026-11-30" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Queues &amp; async jobs</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-11-30">30 Nov 2026</time>
+          <span class="read"><span class="read-time">5</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design a message queue</h2>
+        <p class="lede">A shop's order service must hand work to billing without waiting for it. It drops each order into a queue, and billing takes orders when it can. Design the queue itself.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-11-30-message-queue-sec-functional">Features</a>
+          <a href="#2026-11-30-message-queue-sec-nonfunctional">Qualities</a>
+          <a href="#2026-11-30-message-queue-sec-entities">Entities</a>
+          <a href="#2026-11-30-message-queue-sec-api">API</a>
+          <a href="#2026-11-30-message-queue-sec-hld">Design</a>
+          <a href="#2026-11-30-message-queue-sec-deepdives">Deep dives</a>
+          <a href="#2026-11-30-message-queue-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">6 terms used below</span></summary>
+          <dl>
+            <div><dt>Topic</dt><dd>A named stream of messages, like orders or emails. Producers write to it and consumers read from it.</dd></div>
+            <div><dt>Offset</dt><dd>A message's position number in a log: 0, 1, 2 and so on. A reader says where it is by its offset.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of the data on another machine. The leader takes the writes; followers copy them and can take over.</dd></div>
+            <div><dt>Partition</dt><dd>One slice of a topic. Each partition is its own log, so slices can sit on different machines.</dd></div>
+            <div><dt>Consumer group</dt><dd>Consumers sharing one name. They split a topic's partitions between them, so each message is handled once per group.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-11-30-message-queue-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Producers publish a message to a named <dfn class="term" title="A named stream of messages, like orders or emails. Producers write to it and consumers read from it.">topic</dfn>.</li>
+            <li>Consumers read a topic's messages in order and mark them done.</li>
+            <li>Several consumers can share the work of one topic.</li>
+          </ul>
+          <p class="out">Out of scope: delayed messages, priorities, exactly-once delivery.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-11-30-message-queue-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Durable.</strong> A message we confirmed must survive a dead machine.</li>
+            <li><strong>High throughput.</strong> Assume 50,000 messages a second, more than one machine can take.</li>
+            <li><strong>Ordered per key.</strong> Events for one order must be read in the order they were sent.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-11-30-message-queue-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Message:</strong> a key, a body and a time.</li>
+            <li><strong>Topic:</strong> a name and its number of partitions.</li>
+            <li><strong>Group position:</strong> how far one consumer group has read each partition.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-11-30-message-queue-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/topics/{topic}/messages</code></div>
+              <p>Publish one message. The key picks its partition. 201 Created once it is safely copied. 404 for an unknown topic, 413 over 1 MB, 429 for a sender that is too fast.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "key": "order-17",
+  "body": "{...}" }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "partition": 3, "offset": 9120 }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/topics/{topic}/messages?group=billing&amp;max=100</code></div>
+              <p>Returns the next messages after the group's saved position, so no cursor is needed. If there are none, it waits up to 30 seconds before returning an empty list.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "messages": [ { "partition": 3,
+  "offset": 9120, "key": "order-17",
+  "body": "{...}" } ] }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/topics/{topic}/commits</code></div>
+              <p>Say "I finished up to here". 200 OK.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "group": "billing",
+  "partition": 3, "offset": 9121 }</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "saved": true }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-11-30-message-queue-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 50,000 messages a second at about 1 KB each: 50 MB a second, roughly 4 TB a day. Servers are identical, keep no data, and sit behind a load balancer. Start with one machine.</p>
+            <h4>1. Publish</h4>
+            <p>The server adds each message to the end of a log file on disk. Each message gets the next <dfn class="term" title="A message's position number in a log: 0, 1, 2 and so on. A reader says where it is by its offset.">offset</dfn>: 0, then 1, then 2.</p>
+            <h4>2. Read in order</h4>
+            <p>A consumer asks for messages from offset N and reads on from there. Reading deletes nothing. Messages stay 7 days, so groups read independently and can replay.</p>
+            <h4>3. Mark done</h4>
+            <p>After handling a batch, the consumer saves its new offset under its group name. After a restart, it carries on from that number.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Tables: topics, the log, offsets</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>topics.name</td><td>text</td><td>primary key; also its partition count</td></tr>
+                  <tr><td>log.offset</td><td>bigint</td><td>position in the log file, per partition</td></tr>
+                  <tr><td>log.key, body, time</td><td>text, bytes, time</td><td>the message itself</td></tr>
+                  <tr><td>offsets.group, topic, partition</td><td>text, text, int</td><td>primary key together</td></tr>
+                  <tr><td>offsets.next_offset</td><td>bigint</td><td>where the group carries on</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple message queue. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 340" role="img" aria-labelledby="2026-11-30-message-queue-d1-t 2026-11-30-message-queue-d1-d">
+                <title id="2026-11-30-message-queue-d1-t">Simple message queue</title>
+                <desc id="2026-11-30-message-queue-d1-d">The client sends messages and read requests to one queue server. The server adds messages to the end of a log file and reads from an offset. It also saves each group's offset in a small database. Signs show what each store holds.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="30" width="80" height="60"/><text class="d-text" x="50" y="66" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 60H200"/><path class="d-arrow" d="M194 54L202 60L194 66Z"/><path class="d-arrow" d="M96 54L88 60L96 66Z"/><text class="d-label" style="--i:1" x="145" y="48" text-anchor="middle">POST / GET</text>
+<g class="d-node cmd" style="--i:2"><rect x="200" y="30" width="200" height="116"/><text class="d-text" x="300" y="60" text-anchor="middle">Queue server</text><text class="d-item" x="212" y="86">- add message to log end</text><text class="d-item" x="212" y="106">- read from an offset</text><text class="d-item" x="212" y="126">- save group offsets</text></g>
+<path class="d-edge" style="--i:3" d="M400 60H560"/><path class="d-arrow" d="M554 54L562 60L554 66Z"/><path class="d-arrow" d="M406 54L398 60L406 66Z"/><text class="d-label" style="--i:3" x="480" y="48" text-anchor="middle">append / read</text>
+<g class="d-node chest" style="--i:3"><rect x="560" y="30" width="190" height="60"/><text class="d-text" x="655" y="66" text-anchor="middle">Log file</text></g>
+<path class="d-line" style="--i:3" d="M655 90V110"/>
+<g class="d-note" style="--i:3"><rect x="560" y="110" width="190" height="94"/><text class="d-note-t" x="572" y="130">log file, one topic</text><text class="d-mono" x="572" y="152">offset  next number</text><text class="d-mono" x="572" y="170">key, body, time</text><text class="d-mono" x="572" y="188">kept 7 days</text></g>
+<path class="d-edge" style="--i:4" d="M300 146V240"/><path class="d-arrow" d="M294 234L300 242L306 234Z"/><path class="d-arrow" d="M294 152L300 144L306 152Z"/><text class="d-label" style="--i:4" x="310" y="200" text-anchor="start">get / save offset</text>
+<g class="d-node chest" style="--i:5"><rect x="200" y="240" width="200" height="60"/><text class="d-text" x="300" y="276" text-anchor="middle">Offsets DB</text></g>
+<path class="d-line" style="--i:5" d="M400 270H560"/>
+<g class="d-note" style="--i:5"><rect x="560" y="226" width="190" height="94"/><text class="d-note-t" x="572" y="246">offsets table</text><text class="d-mono" x="572" y="268">group+topic  PK</text><text class="d-mono" x="572" y="286">next_offset</text><text class="d-mono" x="572" y="304">where it left off</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 60H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M90 60H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = publishing a message, cyan = reading. One machine can neither survive a crash nor take 50,000 messages a second.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why a log file, not a table of rows?</strong> Readers only ever say "from offset N, in order". A log answers that with one sequential read, and there are no indexes to keep up to date.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-11-30-message-queue-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we never lose a message?</h4>
+            <p>The disk can die right after we said 201.</p>
+            <ol class="options">
+              <li><strong>One copy, flushed to disk.</strong> Survives a restart, not a dead disk.</li>
+              <li class="pick"><strong>Three copies, reply after two.</strong><span class="pick-tag">Pick</span> Survives one dead machine; every write waits for a copy.</li>
+              <li><strong>Three copies, reply at once.</strong> Fastest, but a crash can still lose the newest messages.</li>
+            </ol>
+            <p>Each partition has one leader and two followers on other machines: <dfn class="term" title="A live copy of the data on another machine. The leader takes the writes; followers copy them and can take over.">replicas</dfn>. The leader adds the message, sends it to the followers, and answers 201 once one follower confirms. If the leader dies, a follower that has every confirmed message takes over, and the metadata database records the new leader. Offsets are saved after processing, so a crash in between hands the message out twice. Delivery is at least once, so consumers ignore repeats.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we scale and keep order?</h4>
+            <p>Assume one machine handles about 10,000 messages a second, so 50,000 needs at least 5.</p>
+            <ol class="options">
+              <li><strong>One log per topic.</strong> Perfect order, but capped at one machine.</li>
+              <li><strong>Spread messages at random.</strong> Scales, but one order's events land on different machines and lose their order.</li>
+              <li class="pick"><strong><dfn class="term" title="One slice of a topic. Each partition is its own log, so slices can sit on different machines.">Partitions</dfn> chosen by key.</strong><span class="pick-tag">Pick</span> Scales, and order holds per key.</li>
+            </ol>
+            <p>Split the topic into 12 partitions, a little above the 5 needed. Each partition is its own log with its own leader, spread over brokers. The producer service computes hash(key) mod 12, so one key always lands in one partition, in order. In a <dfn class="term" title="Consumers sharing one name. They split a topic's partitions between them, so each message is handled once per group.">consumer group</dfn>, each partition is read by one consumer at a time, so consumers share the work and order holds inside a partition. Changing the count later reshuffles keys.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added replicas, partitions and groups. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> splits traffic by path. Publishing and reading are separate services because consumers hold 30-second waits open, so each side scales alone. A small metadata database, with its own replica, knows each partition's leader and each group's offsets.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-11-30-message-queue-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final message queue design. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 670" role="img" aria-labelledby="2026-11-30-message-queue-d2-t 2026-11-30-message-queue-d2-d">
+                <title id="2026-11-30-message-queue-d2-t">Final message queue design</title>
+                <desc id="2026-11-30-message-queue-d2-d">The client talks to an API gateway. POST messages goes to the producer API, which asks the metadata database who leads the partition and appends the message to the leader broker. The leader copies it to a follower broker. GET messages and POST commits go to the consumer API, which finds the leader, reads messages from it and saves the group offset in the metadata database. Signs show the tables and the log.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="270" width="80" height="60"/><text class="d-text" x="50" y="306" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 300H110"/><path class="d-arrow" d="M104 294L112 300L104 306Z"/><path class="d-arrow" d="M96 294L88 300L96 306Z"/>
+<g class="d-node" style="--i:1"><rect x="110" y="40" width="100" height="600"/><text class="d-text" x="160" y="290" text-anchor="middle">API</text><text class="d-text" x="160" y="308" text-anchor="middle">gateway</text><text class="d-item" x="118" y="336">- one door</text><text class="d-item" x="118" y="356">- by path</text></g>
+<path class="d-edge" style="--i:2" d="M210 95H320"/><path class="d-arrow" d="M314 89L322 95L314 101Z"/><path class="d-arrow" d="M216 89L208 95L216 101Z"/><text class="d-label" style="--i:2" x="265" y="85" text-anchor="middle">POST messages</text>
+<g class="d-node cmd" style="--i:3"><rect x="320" y="40" width="190" height="110"/><text class="d-text" x="415" y="70" text-anchor="middle">Producer API</text><text class="d-item" x="332" y="96">- hash key to partition</text><text class="d-item" x="332" y="116">- ask who leads it</text><text class="d-item" x="332" y="136">- reply 201 once copied</text></g>
+<path class="d-edge" style="--i:4" d="M510 95H590"/><path class="d-arrow" d="M584 89L592 95L584 101Z"/><text class="d-label" style="--i:4" x="550" y="85" text-anchor="middle">append</text>
+<g class="d-node chest" style="--i:4"><rect x="590" y="40" width="160" height="190"/><text class="d-text" x="670" y="70" text-anchor="middle">Leader</text><text class="d-text" x="670" y="88" text-anchor="middle">broker</text><text class="d-item" x="600" y="116">- add to its log</text><text class="d-item" x="600" y="136">- give the next offset</text><text class="d-item" x="600" y="156">- copy to followers</text><text class="d-item" x="600" y="176">- serve reads</text></g>
+<path class="d-edge" style="--i:5" d="M670 230V300"/><path class="d-arrow" d="M664 294L670 302L676 294Z"/><text class="d-label" style="--i:5" x="680" y="270" text-anchor="start">copy</text>
+<g class="d-node chest" style="--i:5"><rect x="590" y="300" width="160" height="110"/><text class="d-text" x="670" y="330" text-anchor="middle">Follower</text><text class="d-text" x="670" y="348" text-anchor="middle">broker</text><text class="d-item" x="600" y="374">- keep a copy</text><text class="d-item" x="600" y="394">- lead if it dies</text></g>
+<path class="d-line" style="--i:5" d="M670 410V440"/>
+<g class="d-note" style="--i:5"><rect x="590" y="440" width="160" height="94"/><text class="d-note-t" x="602" y="460">partition log</text><text class="d-mono" x="602" y="482">offset  next no.</text><text class="d-mono" x="602" y="500">key, body, time</text><text class="d-mono" x="602" y="518">kept 7 days</text></g>
+<path class="d-edge" style="--i:6" d="M415 150V250"/><path class="d-arrow" d="M409 244L415 252L421 244Z"/><path class="d-arrow" d="M409 156L415 148L421 156Z"/><text class="d-label" style="--i:6" x="425" y="205" text-anchor="start">who leads?</text>
+<g class="d-node chest" style="--i:6"><rect x="320" y="250" width="190" height="80"/><text class="d-text" x="415" y="280" text-anchor="middle">Metadata DB</text><text class="d-sub" x="415" y="300" text-anchor="middle">replica takes over</text></g>
+<path class="d-line" style="--i:6" d="M415 330V370"/>
+<g class="d-note" style="--i:6"><rect x="320" y="370" width="170" height="134"/><text class="d-note-t" x="332" y="390">database tables</text><text class="d-mono" x="332" y="412">topics  name PK</text><text class="d-mono" x="332" y="430">  partitions, leader</text><text class="d-mono" x="332" y="448">offsets  group+topic</text><text class="d-mono" x="332" y="466">  +partition  PK</text><text class="d-mono" x="332" y="484">  next offset</text></g>
+<path class="d-edge accent" style="--i:7" d="M210 560H320"/><path class="d-arrow accent" d="M314 554L322 560L314 566Z"/><path class="d-arrow accent" d="M216 554L208 560L216 566Z"/><text class="d-label" style="--i:7" x="265" y="550" text-anchor="middle">GET messages</text>
+<path class="d-edge" style="--i:8" d="M210 600H320"/><path class="d-arrow" d="M314 594L322 600L314 606Z"/><path class="d-arrow" d="M216 594L208 600L216 606Z"/><text class="d-label" style="--i:8" x="265" y="590" text-anchor="middle">POST commits</text>
+<g class="d-node cmd" style="--i:7"><rect x="320" y="520" width="190" height="104"/><text class="d-text" x="415" y="550" text-anchor="middle">Consumer API</text><text class="d-item" x="332" y="576">- find the leader</text><text class="d-item" x="332" y="596">- read from the offset</text><text class="d-item" x="332" y="616">- save the group offset</text></g>
+<path class="d-edge" style="--i:9" d="M500 520V330"/><path class="d-arrow" d="M494 336L500 328L506 336Z"/><path class="d-arrow" d="M494 514L500 522L506 514Z"/><text class="d-label" style="--i:9" x="508" y="420" text-anchor="start">offsets</text>
+<path class="d-edge accent" style="--i:10" d="M510 560H565V200H590"/><path class="d-arrow accent" d="M584 194L592 200L584 206Z"/><path class="d-arrow accent" d="M516 554L508 560L516 566Z"/><text class="d-label" style="--i:10" x="558" y="450" text-anchor="end">read</text>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 300H160V95H590"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M90 300H160V560H565V200H590"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system, drawn for one partition; every partition has its own leader and follower on other brokers. Gold = publishing: pick the partition, append, copy, reply 201. Cyan = reading from the group's offset.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>A dead-letter topic for messages that keep failing.</li>
+              <li>Batching and compressing messages to save disk and network.</li>
+              <li>Moving old log segments to cheap storage.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-11-30-message-queue-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>Can you deliver exactly once?</dt><dd>It is very hard. Deliver at least once and make consumers ignore repeats.</dd></div>
+            <div><dt>What if a consumer is slow?</dt><dd>Its lag grows: the newest offset minus its saved one. Add consumers.</dd></div>
+            <div><dt>What if a leader dies?</dt><dd>A follower with every confirmed message takes over.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Deleting a message once it is read, so no one can replay it or share it with another group.</li>
+            <li>Answering 201 before a second copy exists.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Start with the log and the offset. Replicas, partitions and groups each fix one weakness of that simple start.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>The traffic, per-machine speed and 7-day retention are assumptions. Queues that delete a message once it is acknowledged are also valid; this answer follows the log style.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; Alex Xu, <em>System Design Interview Volume 2</em>, distributed message queue chapter; <a href="https://kafka.apache.org/documentation/#design">Apache Kafka documentation, design</a>. This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-11-29-metrics-monitoring" data-topic="Metrics monitoring" data-domain="Write-heavy logging" data-date="2026-11-29" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
