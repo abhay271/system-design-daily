@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-01-stories"><time datetime="2026-12-01">2026-12-01</time><span>Stories: hide on read, delete later, upload straight to storage</span></a></li>
         <li><a href="#2026-11-30-message-queue"><time datetime="2026-11-30">2026-11-30</time><span>Message queue: an append-only log, copied and split by key</span></a></li>
         <li><a href="#2026-11-29-metrics-monitoring"><time datetime="2026-11-29">2026-11-29</time><span>Metrics monitoring: queue the writes, roll up the old points</span></a></li>
         <li><a href="#2026-11-28-reviews-ratings"><time datetime="2026-11-28">2026-11-28</time><span>Reviews and ratings: cache the page, keep a running sum</span></a></li>
@@ -462,6 +463,272 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-01-stories" data-topic="Stories" data-domain="Media &amp; files" data-date="2026-12-01" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Media &amp; files</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-01">1 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design photo stories</h2>
+        <p class="lede">Open a photo app and a row of circles sits at the top. Each circle is a friend's photo that vanishes after 24 hours. Design that feature.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-01-stories-sec-functional">Features</a>
+          <a href="#2026-12-01-stories-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-01-stories-sec-entities">Entities</a>
+          <a href="#2026-12-01-stories-sec-api">API</a>
+          <a href="#2026-12-01-stories-sec-hld">Design</a>
+          <a href="#2026-12-01-stories-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-01-stories-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">7 terms used below</span></summary>
+          <dl>
+            <div><dt>Blob storage</dt><dd>A service that keeps big files (photos, videos) cheaply and safely, each under a key. S3 is the best-known one.</dd></div>
+            <div><dt>Pre-signed URL</dt><dd>A temporary web link that lets its holder upload or download one file, until the link expires. No password is needed.</dd></div>
+            <div><dt>CDN</dt><dd>A network of servers around the world that keep copies of popular files, so a photo loads from a server near the user.</dd></div>
+            <div><dt>Cache</dt><dd>A small, very fast store for answers we would otherwise look up again and again. Checked first, before the slower database.</dd></div>
+            <div><dt>TTL</dt><dd>"Time to live". How long a cache entry may stay before it is thrown away.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It can answer reads and take over if the main one dies.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-01-stories-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Post a photo as a story.</li>
+            <li>See a row of the people you follow who have a live story.</li>
+            <li>Open one person's stories, oldest first.</li>
+          </ul>
+          <p class="out">Out of scope: video, replies, viewer lists, close-friends lists.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-01-stories-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Gone after 24 hours.</strong> That is the whole promise of the product, and people post private moments.</li>
+            <li><strong>Fast to open.</strong> Assume 10 million daily users who open the app about 10 times a day, and tap through quickly.</li>
+            <li><strong>Photos survive until they expire.</strong> A confirmed post must not be lost.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-01-stories-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Story:</strong> an id, its owner, the photo's key and when it expires.</li>
+            <li><strong>Follow:</strong> who follows whom.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-01-stories-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/stories</code></div>
+              <p>Ask for a place to upload a photo. 201 Created. 413 if the photo is over 5 MB, 429 after 50 stories in a day.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "content_type": "image/jpeg",
+  "size": 2400000 }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "story_id": "s_8f3a",
+  "upload_url": "https://…" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method patch">PATCH</span><code>/stories/{story_id}</code></div>
+              <p>Say the upload is done. 200 OK once the photo is found. 409 Conflict if it is missing.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "status": "uploaded" }</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "status": "live",
+  "expires_at": "2026-12-02T08:00Z" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/tray?cursor=…</code></div>
+              <p>The row of people you follow who have a live story, one page at a time.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "users": [ { "user_id": "u_42",
+  "latest_at": "2026-12-01T07:30Z" } ],
+  "next_cursor": "c_9" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/users/{user_id}/stories</code></div>
+              <p>One person's live stories, oldest first. At most 50, so no cursor. 404 for an unknown user, 403 if you do not follow them.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "stories": [ { "story_id": "s_8f3a",
+  "photo_url": "https://…",
+  "expires_at": "2026-12-02T08:00Z" } ] }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-01-stories-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 1 in 10 of the 10 million users posts daily: 1 million a day, about 12 a second. Ten opens each is 100 million opens a day, about 1,200 a second. Reads outnumber posts 100 to 1. Servers are identical, keep no data, and sit behind a load balancer.</p>
+            <h4>1. Post a story</h4>
+            <p>The server saves a <code>pending</code> row and returns a <dfn class="term" title="A temporary web link that lets its holder upload or download one file, until the link expires.">pre-signed URL</dfn>. The phone uploads the photo straight into <dfn class="term" title="A service that keeps big files cheaply and safely, each under a key. S3 is the best-known one.">blob storage</dfn>. The phone then calls PATCH; the server checks the photo exists, marks the row <code>live</code> and sets <code>expires_at</code> to 24 hours later. Story ids are random UUIDs.</p>
+            <h4>2. The row of people</h4>
+            <p>Look up who the user follows (about 200 people), then find who has a live story: one indexed query on those user ids where <code>expires_at</code> is later than now.</p>
+            <h4>3. Open someone's stories</h4>
+            <p>Fetch that person's live stories. Photos load through a <dfn class="term" title="A network of servers around the world that keep copies of popular files, so a photo loads from a server near the user.">CDN</dfn>.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Tables: stories, follows</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>stories.story_id</td><td>uuid</td><td>primary key</td></tr>
+                  <tr><td>stories.user_id, photo_key</td><td>text</td><td>owner, and the photo's key in blob storage</td></tr>
+                  <tr><td>stories.status, expires_at</td><td>text, time</td><td>pending or live; expiry is set at go-live</td></tr>
+                  <tr><td>stories (user_id, expires_at)</td><td>index</td><td>makes both reads fast</td></tr>
+                  <tr><td>follows.follower_id, followee_id</td><td>text, text</td><td>primary key together</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple stories design. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 400" role="img" aria-labelledby="2026-12-01-stories-d1-t 2026-12-01-stories-d1-d">
+                <title id="2026-12-01-stories-d1-t">Simple stories design</title>
+                <desc id="2026-12-01-stories-d1-d">The client talks to an app server, which saves and reads story rows in a database. The client uploads the photo straight to a photo store using a signed link. Signs show what the database and the photo store hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="95" width="80" height="60"/><text class="d-text" x="50" y="131" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 125H200"/><path class="d-arrow" d="M194 119L202 125L194 131Z"/><path class="d-arrow" d="M96 119L88 125L96 131Z"/><text class="d-label" style="--i:1" x="145" y="113" text-anchor="middle">POST / GET</text>
+<g class="d-node cmd" style="--i:2"><rect x="200" y="70" width="200" height="110"/><text class="d-text" x="300" y="100" text-anchor="middle">App server</text><text class="d-item" x="212" y="126">- save pending row</text><text class="d-item" x="212" y="146">- sign upload URL</text><text class="d-item" x="212" y="166">- list live stories</text></g>
+<path class="d-edge" style="--i:3" d="M400 125H560"/><path class="d-arrow" d="M554 119L562 125L554 131Z"/><path class="d-arrow" d="M406 119L398 125L406 131Z"/><text class="d-label" style="--i:3" x="480" y="113" text-anchor="middle">save / read rows</text>
+<g class="d-node chest" style="--i:3"><rect x="560" y="95" width="190" height="60"/><text class="d-text" x="655" y="131" text-anchor="middle">Stories DB</text></g>
+<path class="d-line" style="--i:3" d="M655 155V175"/>
+<g class="d-note" style="--i:3"><rect x="560" y="175" width="190" height="116"/><text class="d-note-t" x="572" y="195">stories table</text><text class="d-mono" x="572" y="217">story_id  PK</text><text class="d-mono" x="572" y="235">user_id, photo_key</text><text class="d-mono" x="572" y="253">status, expires_at</text><text class="d-mono" x="572" y="271">index user+expires</text></g>
+<path class="d-edge" style="--i:4" d="M50 155V350H200"/><path class="d-arrow" d="M194 344L202 350L194 356Z"/><text class="d-label" style="--i:4" x="125" y="340" text-anchor="middle">PUT photo</text>
+<g class="d-node chest" style="--i:5"><rect x="200" y="320" width="200" height="60"/><text class="d-text" x="300" y="356" text-anchor="middle">Photo store</text></g>
+<path class="d-line" style="--i:5" d="M400 350H440"/>
+<g class="d-note" style="--i:5"><rect x="440" y="305" width="190" height="80"/><text class="d-note-t" x="452" y="325">photo store</text><text class="d-mono" x="452" y="347">stories/{story_id}</text><text class="d-mono" x="452" y="365">JPEG, 5 MB max</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 125H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M90 125H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = posting a story, cyan = opening one. One app server and no cache cannot take 1,200 opens a second for long.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why upload straight to blob storage?</strong> 12 posts a second at 2 MB is 24 MB a second of photo bytes. Blob storage takes that directly, so our servers only handle small requests.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-01-stories-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do stories vanish after 24 hours?</h4>
+            <p>A story must vanish on time, even if cleanup is late.</p>
+            <ol class="options">
+              <li><strong>A timer per story.</strong> Exact, but 1 million timers a day to run and retry.</li>
+              <li><strong>Storage auto-delete only.</strong> It runs about daily, so photos could linger a day too long.</li>
+              <li class="pick"><strong>Check the clock on every read.</strong><span class="pick-tag">Pick</span> Hidden the moment it expires; cleanup can be slow.</li>
+            </ol>
+            <p>Every query adds <code>expires_at</code> later than now. Photo links are signed CDN links that stop working at <code>expires_at</code>, so a copied link dies too. Cleanup only saves space: a nightly job deletes rows over 2 days old, and a storage rule deletes photos over 2 days old. At 2 MB each, 1 million photos is 2 TB a day, so deleting keeps storage flat.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we open the row quickly?</h4>
+            <p>It runs 1,200 times a second and barely changes minute to minute.</p>
+            <ol class="options">
+              <li><strong>Query the database every time.</strong> Simplest, but all reads hit one place.</li>
+              <li><strong>Build each follower's row when someone posts.</strong> Fast reads, but one post by a popular user updates millions of rows.</li>
+              <li class="pick"><strong>Cache each person's live stories.</strong><span class="pick-tag">Pick</span> Cheap, and a post updates one entry.</li>
+            </ol>
+            <p>A <dfn class="term" title="A small, very fast store for answers we would otherwise look up again and again. Checked first, before the slower database.">cache</dfn> maps user id to their story ids and photo keys, with a <dfn class="term" title="Time to live: how long a cache entry may stay before it is thrown away.">TTL</dfn> of 60 seconds. The view service reads the entries for everyone you follow; on a miss it reads a <dfn class="term" title="A live copy of a database on another machine. It can answer reads and take over if the main one dies.">replica</dfn> and fills the entry. It still drops anything past <code>expires_at</code>. A new story may take a minute to show, which is fine here. If the cache dies, reads use the replica: slower, never wrong.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added expiry checks, signed CDN links, a cleanup job and the cache. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> splits traffic by path. Posting and viewing are separate because views outnumber posts 100 to 1, so the view side scales alone. Blob storage keeps several copies of each photo, and the database replica takes over if the main one dies.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-01-stories-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final stories design. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 810" role="img" aria-labelledby="2026-12-01-stories-d2-t 2026-12-01-stories-d2-d">
+                <title id="2026-12-01-stories-d2-t">Final stories design</title>
+                <desc id="2026-12-01-stories-d2-d">The client talks to an API gateway. Posting and patching stories go to the post service, which saves rows in the stories database. Opening the tray or a person's stories goes to the view service, which checks the cache first and reads the database replica on a miss. A cleanup job deletes old rows. The client uploads photos straight to the photo store with a signed link and loads them through a CDN, which fetches from the photo store on a miss. Signs show what each store holds.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="270" width="80" height="60"/><text class="d-text" x="50" y="306" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 300H110"/><path class="d-arrow" d="M104 294L112 300L104 306Z"/><path class="d-arrow" d="M96 294L88 300L96 306Z"/>
+<g class="d-node" style="--i:1"><rect x="110" y="40" width="90" height="520"/><text class="d-text" x="155" y="290" text-anchor="middle">API</text><text class="d-text" x="155" y="308" text-anchor="middle">gateway</text><text class="d-item" x="118" y="336">- one door</text><text class="d-item" x="118" y="356">- by path</text></g>
+<path class="d-edge" style="--i:2" d="M200 150H310"/><path class="d-arrow" d="M304 144L312 150L304 156Z"/><path class="d-arrow" d="M206 144L198 150L206 156Z"/><text class="d-label" style="--i:2" x="255" y="128" text-anchor="middle">POST, PATCH</text><text class="d-label" style="--i:2" x="255" y="142" text-anchor="middle">/stories</text>
+<g class="d-node cmd" style="--i:3"><rect x="310" y="110" width="190" height="130"/><text class="d-text" x="405" y="140" text-anchor="middle">Post service</text><text class="d-item" x="322" y="166">- make a story id</text><text class="d-item" x="322" y="186">- save pending row</text><text class="d-item" x="322" y="206">- sign upload URL</text><text class="d-item" x="322" y="226">- go live, set expiry</text></g>
+<path class="d-edge" style="--i:4" d="M500 190H590"/><path class="d-arrow" d="M584 184L592 190L584 196Z"/><text class="d-label" style="--i:4" x="545" y="180" text-anchor="middle">save row</text>
+<g class="d-node furnace" style="--i:4"><rect x="590" y="30" width="160" height="90"/><text class="d-text" x="670" y="60" text-anchor="middle">Cleanup job</text><text class="d-item" x="600" y="86">- every night</text><text class="d-item" x="600" y="106">- drop rows over 2 days</text></g>
+<path class="d-edge" style="--i:5" d="M670 120V170"/><path class="d-arrow" d="M664 164L670 172L676 164Z"/><text class="d-label" style="--i:5" x="680" y="150" text-anchor="start">delete old</text>
+<g class="d-node chest" style="--i:4"><rect x="590" y="170" width="160" height="66"/><text class="d-text" x="670" y="200" text-anchor="middle">Stories DB</text><text class="d-sub" x="670" y="218" text-anchor="middle">primary + replica</text></g>
+<path class="d-line" style="--i:4" d="M670 236V256"/>
+<g class="d-note" style="--i:4"><rect x="560" y="256" width="190" height="150"/><text class="d-note-t" x="572" y="276">stories + follows</text><text class="d-mono" x="572" y="298">stories  story_id  PK</text><text class="d-mono" x="572" y="316">  user_id, photo_key</text><text class="d-mono" x="572" y="334">  status, expires_at</text><text class="d-mono" x="572" y="352">  index user+expires</text><text class="d-mono" x="572" y="370">follows  follower_id,</text><text class="d-mono" x="572" y="388">  followee_id  PK</text></g>
+<path class="d-edge accent" style="--i:6" d="M200 345H310"/><path class="d-arrow accent" d="M304 339L312 345L304 351Z"/><path class="d-arrow accent" d="M206 339L198 345L206 351Z"/><text class="d-label" style="--i:6" x="255" y="335" text-anchor="middle">GET /tray</text>
+<path class="d-edge accent" style="--i:6" d="M200 410H310"/><path class="d-arrow accent" d="M304 404L312 410L304 416Z"/><path class="d-arrow accent" d="M206 404L198 410L206 416Z"/><text class="d-label" style="--i:6" x="255" y="378" text-anchor="middle">GET /users/</text><text class="d-label" style="--i:6" x="255" y="392" text-anchor="middle">{id}/stories</text>
+<g class="d-node cmd" style="--i:7"><rect x="310" y="310" width="190" height="130"/><text class="d-text" x="405" y="340" text-anchor="middle">View service</text><text class="d-item" x="322" y="366">- list who I follow</text><text class="d-item" x="322" y="386">- check the cache first</text><text class="d-item" x="322" y="406">- on miss, read replica</text><text class="d-item" x="322" y="426">- hide expired, sign URLs</text></g>
+<path class="d-edge" style="--i:8" d="M500 330H545V220H590"/><path class="d-arrow" d="M584 214L592 220L584 226Z"/><path class="d-arrow" d="M506 324L498 330L506 336Z"/><text class="d-label" style="--i:8" x="539" y="285" text-anchor="end">read rows</text>
+<path class="d-edge accent" style="--i:9" d="M500 435H590"/><path class="d-arrow accent" d="M584 429L592 435L584 441Z"/><path class="d-arrow accent" d="M506 429L498 435L506 441Z"/><text class="d-label" style="--i:9" x="545" y="425" text-anchor="middle">check first</text>
+<g class="d-node gem" style="--i:9"><rect x="590" y="420" width="160" height="60"/><text class="d-text" x="670" y="448" text-anchor="middle">Cache</text><text class="d-sub" x="670" y="466" text-anchor="middle">per-person lists</text></g>
+<path class="d-line" style="--i:9" d="M670 480V500"/>
+<g class="d-note" style="--i:9"><rect x="560" y="500" width="190" height="100"/><text class="d-note-t" x="572" y="520">cache: story lists</text><text class="d-mono" x="572" y="542">key  user_id</text><text class="d-mono" x="572" y="560">val  ids + photo keys</text><text class="d-mono" x="572" y="578">TTL  60 seconds</text></g>
+<path class="d-edge" style="--i:10" d="M70 330V600H405V650"/><path class="d-arrow" d="M399 644L405 652L411 644Z"/><text class="d-label" style="--i:10" x="237" y="590" text-anchor="middle">PUT photo</text>
+<g class="d-node chest" style="--i:10"><rect x="310" y="650" width="190" height="70"/><text class="d-text" x="405" y="680" text-anchor="middle">Photo store</text><text class="d-sub" x="405" y="698" text-anchor="middle">blob storage</text></g>
+<path class="d-line" style="--i:10" d="M285 685H310"/>
+<g class="d-note" style="--i:10"><rect x="105" y="637" width="180" height="96"/><text class="d-note-t" x="117" y="657">photo store</text><text class="d-mono" x="117" y="679">stories/{story_id}</text><text class="d-mono" x="117" y="697">JPEG, 5 MB max</text><text class="d-mono" x="117" y="715">gone after 2 days</text></g>
+<path class="d-edge accent" style="--i:11" d="M500 685H590"/><path class="d-arrow accent" d="M584 679L592 685L584 691Z"/><path class="d-arrow accent" d="M506 679L498 685L506 691Z"/><text class="d-label" style="--i:11" x="545" y="675" text-anchor="middle">on miss</text>
+<g class="d-node" style="--i:11"><rect x="590" y="650" width="160" height="90"/><text class="d-text" x="670" y="680" text-anchor="middle">CDN</text><text class="d-item" x="600" y="706">- check signed link</text><text class="d-item" x="600" y="726">- keep popular photos</text></g>
+<path class="d-edge accent" style="--i:12" d="M30 330V785H670V742"/><path class="d-arrow accent" d="M664 748L670 740L676 748Z"/><text class="d-label" style="--i:12" x="350" y="775" text-anchor="middle">GET photo</text>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 300H155V150H405V190H590"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M90 300H155V345H405V435H590"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = posting: save a pending row, upload the photo with a signed link, go live. Cyan = opening: check the cache, read the replica on a miss, load photos through the CDN.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Resize each photo into a few sizes for slow phones.</li>
+              <li>A "seen" dot, using a queue to record views.</li>
+              <li>Push notifications for close friends' stories.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-01-stories-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>What if the upload dies halfway?</dt><dd>The row stays <code>pending</code>, so nobody sees it.</dd></div>
+            <div><dt>What if one story is hugely popular?</dt><dd>The CDN serves the photo and the cache serves one hot entry.</dd></div>
+            <div><dt>How would you show who viewed a story?</dt><dd>Queue each view and count it in the background.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Trusting a delete job to hide stories exactly at 24 hours.</li>
+            <li>Sending photo bytes through the app servers.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Say "hide first, delete later".</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>Traffic, the 5 MB limit, the 60-second TTL and 2-day cleanup are assumptions. Building each follower's row at post time is also valid.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html">AWS docs, S3 pre-signed URLs</a>; <a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lifecycle-mgmt.html">AWS docs, S3 lifecycle rules</a>; <a href="https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/PrivateContent.html">AWS docs, CloudFront private content</a>. This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
+
     <article class="entry" id="2026-11-30-message-queue" data-topic="Message queue" data-domain="Queues &amp; async jobs" data-date="2026-11-30" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
