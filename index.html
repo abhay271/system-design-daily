@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-02-follow-system"><time datetime="2026-12-02">2026-12-02</time><span>Follow system: one row per pair, counts kept beside it</span></a></li>
         <li><a href="#2026-12-01-stories"><time datetime="2026-12-01">2026-12-01</time><span>Stories: hide on read, delete later, upload straight to storage</span></a></li>
         <li><a href="#2026-11-30-message-queue"><time datetime="2026-11-30">2026-11-30</time><span>Message queue: an append-only log, copied and split by key</span></a></li>
         <li><a href="#2026-11-29-metrics-monitoring"><time datetime="2026-11-29">2026-11-29</time><span>Metrics monitoring: queue the writes, roll up the old points</span></a></li>
@@ -463,6 +464,256 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-02-follow-system" data-topic="Follow system" data-domain="Feeds" data-date="2026-12-02" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Feeds</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-02">2 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design a follow system</h2>
+        <p class="lede">Open a profile in a social app. There is a Follow button and a number like "1.2M followers". Design the part that remembers who follows whom.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-02-follow-system-sec-functional">Features</a>
+          <a href="#2026-12-02-follow-system-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-02-follow-system-sec-entities">Entities</a>
+          <a href="#2026-12-02-follow-system-sec-api">API</a>
+          <a href="#2026-12-02-follow-system-sec-hld">Design</a>
+          <a href="#2026-12-02-follow-system-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-02-follow-system-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">7 terms used below</span></summary>
+          <dl>
+            <div><dt>Idempotent</dt><dd>Doing it twice has the same result as doing it once. Following someone twice still leaves one follow.</dd></div>
+            <div><dt>Cursor</dt><dd>A bookmark the server hands back with a page of results. Send it back to get the next page.</dd></div>
+            <div><dt>Cache</dt><dd>A small, very fast store for answers we would otherwise look up again and again. Checked first, before the slower database.</dd></div>
+            <div><dt>TTL</dt><dd>"Time to live". How long a cache entry may stay before it is thrown away.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It can answer reads and take over if the main one dies.</dd></div>
+            <div><dt>Transaction</dt><dd>A group of database changes that either all happen or none do.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-02-follow-system-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Follow and unfollow a person.</li>
+            <li>See a profile with follower and following counts, and whether you follow them.</li>
+            <li>Browse a person's followers, one page at a time.</li>
+          </ul>
+          <p class="out">Out of scope: the feed of posts, blocking, private accounts, suggestions.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-02-follow-system-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Fast profile page.</strong> Assume 10 million users who open about 10 profiles a day each.</li>
+            <li><strong>One follow per pair.</strong> A double tap or a retry must not make two follows or a count that is off by one.</li>
+            <li><strong>Big lists stay quick.</strong> One star may have 5 million followers, so we never load a whole list.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-02-follow-system-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>User:</strong> an id, a name and two counts: followers and following.</li>
+            <li><strong>Follow:</strong> who follows whom.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-02-follow-system-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method put">PUT</span><code>/me/following/{user_id}</code></div>
+              <p>Follow someone. It is <dfn class="term" title="Doing it twice has the same result as doing it once.">idempotent</dfn>, so a repeat is harmless. 400 if it is yourself, 404 if the user is unknown, 409 if you already follow 5,000 people (an assumed cap).</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "following": true }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method delete">DELETE</span><code>/me/following/{user_id}</code></div>
+              <p>Unfollow. Also fine if you were not following them.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 204 No Content</span><pre>(empty)</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/users/{user_id}</code></div>
+              <p>The profile card. 404 for an unknown user.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "user_id": "u_42", "name": "Asha",
+  "follower_count": 1200000,
+  "following_count": 310,
+  "is_following": true }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/users/{user_id}/followers?cursor=…</code></div>
+              <p>One page of 50 followers, plus a <dfn class="term" title="A bookmark the server hands back with a page of results. Send it back to get the next page.">cursor</dfn> for the next page.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "users": [ { "user_id": "u_7",
+  "name": "Ravi" } ],
+  "next_cursor": "u_7" }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-02-follow-system-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume each of 10 million users follows about 200 people: 2 billion rows, about 100 GB. Profile views run about 1,200 a second. Follows are about 1 per user per day: roughly 120 a second, which one database handles, so no sharding yet. Servers are identical, keep no data, and sit behind a load balancer.</p>
+            <h4>1. Follow and unfollow</h4>
+            <p>Follow inserts one row: the follower and the person followed. Unfollow deletes it. The pair is the key, so a follow needs no id of its own. The two counts live on the user row.</p>
+            <h4>2. The profile</h4>
+            <p>Read the user row for name and counts. Then one key lookup in the follows table answers "do I follow them?".</p>
+            <h4>3. The followers list</h4>
+            <p>Find rows for this person, in follower id order, 50 at a time. The cursor is the last id seen, so the next page starts right after it. Page numbers would make the database count past every skipped row.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Tables: follows, users</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>follows.follower_id, followee_id</td><td>text, text</td><td>primary key together</td></tr>
+                  <tr><td>follows (followee_id, follower_id)</td><td>index</td><td>makes the followers list fast</td></tr>
+                  <tr><td>users.user_id</td><td>uuid</td><td>primary key, made at sign-up</td></tr>
+                  <tr><td>users.name, follower_count, following_count</td><td>text, int, int</td><td>shown on the profile</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple follow system. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 310" role="img" aria-labelledby="2026-12-02-follow-system-d1-t 2026-12-02-follow-system-d1-d">
+                <title id="2026-12-02-follow-system-d1-t">Simple follow system</title>
+                <desc id="2026-12-02-follow-system-d1-d">The client talks to an app server, which adds and removes follow rows and reads profiles and follower pages in one database. A sign shows what the database holds.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="95" width="80" height="60"/><text class="d-text" x="50" y="131" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 125H200"/><path class="d-arrow" d="M194 119L202 125L194 131Z"/><path class="d-arrow" d="M96 119L88 125L96 131Z"/><text class="d-label" style="--i:1" x="145" y="113" text-anchor="middle">PUT / GET</text>
+<g class="d-node cmd" style="--i:2"><rect x="200" y="70" width="200" height="110"/><text class="d-text" x="300" y="100" text-anchor="middle">App server</text><text class="d-item" x="212" y="126">- add or remove a row</text><text class="d-item" x="212" y="146">- read profile, counts</text><text class="d-item" x="212" y="166">- page the followers</text></g>
+<path class="d-edge" style="--i:3" d="M400 125H560"/><path class="d-arrow" d="M554 119L562 125L554 131Z"/><path class="d-arrow" d="M406 119L398 125L406 131Z"/><text class="d-label" style="--i:3" x="480" y="113" text-anchor="middle">save / read rows</text>
+<g class="d-node chest" style="--i:3"><rect x="560" y="95" width="190" height="60"/><text class="d-text" x="655" y="131" text-anchor="middle">Follows DB</text></g>
+<path class="d-line" style="--i:3" d="M655 155V175"/>
+<g class="d-note" style="--i:3"><rect x="560" y="175" width="190" height="116"/><text class="d-note-t" x="572" y="195">follows, users</text><text class="d-mono" x="572" y="217">follows  follower_id,</text><text class="d-mono" x="572" y="235">  followee_id  PK</text><text class="d-mono" x="572" y="253">users  user_id  PK</text><text class="d-mono" x="572" y="271">  name, 2 counts</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 125H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M90 125H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = following someone, cyan = opening a profile.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why one row per pair?</strong> Unfollow is a delete and "do I follow them?" is one key lookup. A follower list inside the user record would grow without end for a star.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-02-follow-system-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we serve a profile fast?</h4>
+            <p>A star's profile says "5,000,000 followers". Counting rows on every view would scan millions of them.</p>
+            <ol class="options">
+              <li><strong>Count the rows each time.</strong> Always exact, but 1,200 huge scans a second.</li>
+              <li><strong>A count column on the user row.</strong> One cheap read, but every view still reaches the database.</li>
+              <li class="pick"><strong>Count column plus a cache.</strong><span class="pick-tag">Pick</span> Cheap reads, and most never reach the database.</li>
+            </ol>
+            <p>A <dfn class="term" title="A small, very fast store for answers we would otherwise look up again and again. Checked first, before the slower database.">cache</dfn> maps user id to name and both counts, with a <dfn class="term" title="Time to live: how long a cache entry may stay before it is thrown away.">TTL</dfn> of 60 seconds. The profile service checks it first. On a miss it reads a <dfn class="term" title="A live copy of a database on another machine. It can answer reads and take over if the main one dies.">replica</dfn> and fills the entry. Nothing clears it: a minute-old count is fine here. "Do I follow them?" differs per viewer, so it is one key lookup on the replica instead. If the cache dies, reads go to the replica: slower, never wrong.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we keep one follow per pair?</h4>
+            <p>A double tap or retry can send the same follow twice at once.</p>
+            <ol class="options">
+              <li><strong>Check, then insert.</strong> Two requests can both see "not following" and both insert.</li>
+              <li><strong>Lock the user row first.</strong> Safe, but every follow of a star waits in line.</li>
+              <li class="pick"><strong>Primary key plus insert-or-ignore.</strong><span class="pick-tag">Pick</span> The database itself refuses a second row.</li>
+            </ol>
+            <p>The insert says "add this pair unless it exists", and the database reports how many rows it added. Only if it added one do we add 1 to both counts, in the same <dfn class="term" title="A group of database changes that either all happen or none do.">transaction</dfn>. A repeat changes nothing, and a crash cannot leave a row without its count. Unfollow subtracts only if a row was deleted.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> splits traffic by path. Profile views outnumber follows 10 to 1, so the profile service is separate and can be scaled alone. If the primary dies, the replica takes over; profiles keep loading.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-02-follow-system-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final follow system. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 640" role="img" aria-labelledby="2026-12-02-follow-system-d2-t 2026-12-02-follow-system-d2-d">
+                <title id="2026-12-02-follow-system-d2-t">Final follow system</title>
+                <desc id="2026-12-02-follow-system-d2-d">The client talks to an API gateway. Follow and unfollow requests go to the follow service, which inserts or deletes a row and updates the counts in the follows database. Profile and follower page requests go to the profile service, which checks the cache first and reads the database replica on a miss. Signs show what each store holds.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="270" width="80" height="60"/><text class="d-text" x="50" y="306" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 300H110"/><path class="d-arrow" d="M104 294L112 300L104 306Z"/><path class="d-arrow" d="M96 294L88 300L96 306Z"/>
+<g class="d-node" style="--i:1"><rect x="110" y="40" width="90" height="460"/><text class="d-text" x="155" y="290" text-anchor="middle">API</text><text class="d-text" x="155" y="308" text-anchor="middle">gateway</text><text class="d-item" x="118" y="336">- one door</text><text class="d-item" x="118" y="356">- by path</text></g>
+<path class="d-edge" style="--i:2" d="M200 150H310"/><path class="d-arrow" d="M304 144L312 150L304 156Z"/><path class="d-arrow" d="M206 144L198 150L206 156Z"/><text class="d-label" style="--i:2" x="255" y="128" text-anchor="middle">PUT, DELETE</text><text class="d-label" style="--i:2" x="255" y="142" text-anchor="middle">/me/following</text>
+<g class="d-node cmd" style="--i:3"><rect x="310" y="110" width="190" height="150"/><text class="d-text" x="405" y="138" text-anchor="middle">Follow</text><text class="d-text" x="405" y="156" text-anchor="middle">service</text><text class="d-item" x="322" y="184">- reject self, 5,000 cap</text><text class="d-item" x="322" y="204">- insert pair, skip repeat</text><text class="d-item" x="322" y="224">- change counts in same</text><text class="d-item" x="332" y="244">transaction</text></g>
+<path class="d-edge" style="--i:4" d="M500 190H590"/><path class="d-arrow" d="M584 184L592 190L584 196Z"/><text class="d-label" style="--i:4" x="545" y="180" text-anchor="middle">save edge</text>
+<g class="d-node chest" style="--i:4"><rect x="590" y="170" width="160" height="66"/><text class="d-text" x="670" y="200" text-anchor="middle">Follows DB</text><text class="d-sub" x="670" y="218" text-anchor="middle">primary + replica</text></g>
+<path class="d-line" style="--i:4" d="M670 236V256"/>
+<g class="d-note" style="--i:4"><rect x="560" y="256" width="190" height="130"/><text class="d-note-t" x="572" y="276">follows + users</text><text class="d-mono" x="572" y="298">follows  follower_id,</text><text class="d-mono" x="572" y="316">  followee_id  PK</text><text class="d-mono" x="572" y="334">  index on followee</text><text class="d-mono" x="572" y="352">users  user_id  PK</text><text class="d-mono" x="572" y="370">  name, 2 counts</text></g>
+<path class="d-edge accent" style="--i:6" d="M200 345H310"/><path class="d-arrow accent" d="M304 339L312 345L304 351Z"/><path class="d-arrow accent" d="M206 339L198 345L206 351Z"/><text class="d-label" style="--i:6" x="255" y="321" text-anchor="middle">GET /users/</text><text class="d-label" style="--i:6" x="255" y="335" text-anchor="middle">{id}</text>
+<path class="d-edge accent" style="--i:6" d="M200 410H310"/><path class="d-arrow accent" d="M304 404L312 410L304 416Z"/><path class="d-arrow accent" d="M206 404L198 410L206 416Z"/><text class="d-label" style="--i:6" x="255" y="378" text-anchor="middle">GET /users/</text><text class="d-label" style="--i:6" x="255" y="392" text-anchor="middle">{id}/followers</text>
+<g class="d-node cmd" style="--i:7"><rect x="310" y="310" width="190" height="150"/><text class="d-text" x="405" y="338" text-anchor="middle">Profile</text><text class="d-text" x="405" y="356" text-anchor="middle">service</text><text class="d-item" x="322" y="384">- check the cache first</text><text class="d-item" x="322" y="404">- on miss, read replica</text><text class="d-item" x="322" y="424">- do I follow them?</text><text class="d-item" x="322" y="444">- page the followers</text></g>
+<path class="d-edge" style="--i:8" d="M500 330H545V220H590"/><path class="d-arrow" d="M584 214L592 220L584 226Z"/><path class="d-arrow" d="M506 324L498 330L506 336Z"/><text class="d-label" style="--i:8" x="539" y="285" text-anchor="end">read rows</text>
+<path class="d-edge accent" style="--i:9" d="M500 435H590"/><path class="d-arrow accent" d="M584 429L592 435L584 441Z"/><path class="d-arrow accent" d="M506 429L498 435L506 441Z"/><text class="d-label" style="--i:9" x="545" y="425" text-anchor="middle">check first</text>
+<g class="d-node gem" style="--i:9"><rect x="590" y="420" width="160" height="60"/><text class="d-text" x="670" y="448" text-anchor="middle">Cache</text><text class="d-sub" x="670" y="466" text-anchor="middle">profile cards</text></g>
+<path class="d-line" style="--i:9" d="M670 480V500"/>
+<g class="d-note" style="--i:9"><rect x="560" y="500" width="190" height="100"/><text class="d-note-t" x="572" y="520">cache: profiles</text><text class="d-mono" x="572" y="542">key  user_id</text><text class="d-mono" x="572" y="560">val  name + counts</text><text class="d-mono" x="572" y="578">TTL  60 seconds</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 300H155V150H405V190H590"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M90 300H155V345H405V435H590"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = following: insert the pair once and change both counts together. Cyan = opening a profile: check the cache, read the replica on a miss.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>For viral accounts, count follows through a queue in batches, so one row is not a hot spot.</li>
+              <li>Notify a person of a new follower, using a queue and workers.</li>
+              <li>Split the follows table across databases when one machine is full.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-02-follow-system-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>How do you list who someone follows?</dt><dd>The primary key starts with the follower id, so it is one ordered scan.</dd></div>
+            <div><dt>What if a star gains 1,000 followers a second?</dt><dd>Batch the count updates through a queue. The follow rows themselves do not clash.</dd></div>
+            <div><dt>Why not keep followers as a list in the user record?</dt><dd>It grows without limit.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Counting rows on every profile view.</li>
+            <li>Checking "already following?" first, then inserting.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Say "the pair is the key". It makes follows safe to repeat and lookups instant.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>Traffic, the 5,000 cap, the 60-second TTL and 50 per page are assumptions. A graph database is also valid. The app shows a new follow itself, since a replica may lag a moment.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://www.postgresql.org/docs/current/sql-insert.html">PostgreSQL docs, INSERT ... ON CONFLICT</a>; <a href="https://use-the-index-luke.com/no-offset">Use The Index, Luke, paging without OFFSET</a>. This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
+
     <article class="entry" id="2026-12-01-stories" data-topic="Stories" data-domain="Media &amp; files" data-date="2026-12-01" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
