@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-04-audit-log"><time datetime="2026-12-04">2026-12-04</time><span>Audit log: queue the events, insert in batches, never edit</span></a></li>
         <li><a href="#2026-12-03-like-button"><time datetime="2026-12-03">2026-12-03</time><span>Like button: one row per pair, count split into slots</span></a></li>
         <li><a href="#2026-12-02-follow-system"><time datetime="2026-12-02">2026-12-02</time><span>Follow system: one row per pair, counts kept beside it</span></a></li>
         <li><a href="#2026-12-01-stories"><time datetime="2026-12-01">2026-12-01</time><span>Stories: hide on read, delete later, upload straight to storage</span></a></li>
@@ -465,6 +466,242 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-04-audit-log" data-topic="Audit log" data-domain="Write-heavy logging" data-date="2026-12-04" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Write-heavy logging</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-04">4 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design an audit log</h2>
+        <p class="lede">When someone changes a setting, deletes a file or logs in, a company wants a record of who did what, and when. If something goes wrong, that record is the proof. Design the system that keeps it.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-04-audit-log-sec-functional">Features</a>
+          <a href="#2026-12-04-audit-log-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-04-audit-log-sec-entities">Entities</a>
+          <a href="#2026-12-04-audit-log-sec-api">API</a>
+          <a href="#2026-12-04-audit-log-sec-hld">Design</a>
+          <a href="#2026-12-04-audit-log-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-04-audit-log-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">8 terms used below</span></summary>
+          <dl>
+            <div><dt>Idempotent</dt><dd>Doing it twice has the same result as doing it once. Sending the same event twice still stores it once.</dd></div>
+            <div><dt>Cursor</dt><dd>A bookmark the server hands back with a page of results. Send it back to get the next page.</dd></div>
+            <div><dt>Append-only</dt><dd>Rows are only ever added. They are never changed or deleted.</dd></div>
+            <div><dt>Queue</dt><dd>A line of messages waiting to be handled, in order. The sender drops a message and moves on.</dd></div>
+            <div><dt>Worker</dt><dd>A program that takes messages off a queue and does the slow work.</dd></div>
+            <div><dt>Partition</dt><dd>One slice of a big table, kept as its own smaller table. Here, one month of events.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It can answer reads and take over if the main one dies.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-04-audit-log-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Record an event: who did what to what, and when.</li>
+            <li>Look up one account's events, filtered by person and time range.</li>
+          </ul>
+          <p class="out">Out of scope: dashboards, alerts, free-text search, deciding what is worth logging.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-04-audit-log-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Never lose an event.</strong> A trail with a gap proves nothing, so an accepted event must survive crashes.</li>
+            <li><strong>Never slow the main app.</strong> Logging runs beside every user action, so it must answer in milliseconds.</li>
+            <li><strong>Cannot be edited.</strong> A record only counts as proof if nobody, even our own code, can quietly change it.</li>
+            <li><strong>Fast lookups in a huge pile.</strong> Events only grow, but people ask about one account and a short window.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-04-audit-log-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Event:</strong> the actor (who), the action, the target (what it hit) and the time.</li>
+            <li><strong>Account:</strong> the customer that owns a trail. One account never sees another's events.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-04-audit-log-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/events</code></div>
+              <p>Another of our services reports one event. The account comes from the auth token. The sender makes the <code>event_id</code>, so a retry is <dfn class="term" title="Doing it twice has the same result as doing it once.">idempotent</dfn>. 202 means "safely queued", not "stored yet". 400 for bad fields, 503 if we cannot queue it.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "event_id": "e_9f2c",
+  "actor": "u_17",
+  "action": "file.delete",
+  "target": "doc_88",
+  "time": "2026-12-04T09:30:00Z" }</pre></div>
+                <div><span class="io-l">Response 202 Accepted</span><pre>{ "event_id": "e_9f2c" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/events?actor=u_17&amp;from=…&amp;to=…&amp;cursor=…</code></div>
+              <p>One page of 50 events, newest first, plus a <dfn class="term" title="A bookmark the server hands back with a page of results. Send it back to get the next page.">cursor</dfn> for the next page.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "events": [ { "event_id": "e_9f2c",
+  "actor": "u_17",
+  "action": "file.delete",
+  "target": "doc_88",
+  "time": "2026-12-04T09:30:00Z" } ],
+  "next_cursor": "2026-12-04T09:30:00Z|e_9f2c" }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-04-audit-log-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 20 million events a day: about 230 a second on average, maybe 1,000 at peak. A database can take that. Servers are identical, keep no data, and sit behind a load balancer.</p>
+            <h4>1. Record an event</h4>
+            <p>The app server checks the fields and inserts one row. The sender's <code>event_id</code> is part of the key, so a repeat simply fails to insert. The table is <dfn class="term" title="Rows are only ever added. They are never changed or deleted.">append-only</dfn>: our services get permission to insert and read, never to update or delete.</p>
+            <h4>2. Look up events</h4>
+            <p>The key starts with the account, then time, so one account's events sit together in time order. A time window reads one slice of the index. The person filter is applied to that small slice.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: events</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>account_id, time, event_id</td><td>text, timestamp, uuid</td><td>primary key together; serves every lookup</td></tr>
+                  <tr><td>actor, action, target</td><td>text</td><td>who did what to what</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple audit log. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 310" role="img" aria-labelledby="2026-12-04-audit-log-d1-t 2026-12-04-audit-log-d1-d">
+                <title id="2026-12-04-audit-log-d1-t">Simple audit log</title>
+                <desc id="2026-12-04-audit-log-d1-d">The client talks to an app server, which inserts event rows and reads event pages in one database. A sign shows what the database holds.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="95" width="80" height="60"/><text class="d-text" x="50" y="131" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 125H200"/><path class="d-arrow" d="M194 119L202 125L194 131Z"/><path class="d-arrow" d="M96 119L88 125L96 131Z"/><text class="d-label" style="--i:1" x="145" y="113" text-anchor="middle">POST / GET</text>
+<g class="d-node cmd" style="--i:2"><rect x="200" y="70" width="200" height="110"/><text class="d-text" x="300" y="100" text-anchor="middle">App server</text><text class="d-item" x="212" y="126">- check the fields</text><text class="d-item" x="212" y="146">- insert one event row</text><text class="d-item" x="212" y="166">- read a page of events</text></g>
+<path class="d-edge" style="--i:3" d="M400 125H560"/><path class="d-arrow" d="M554 119L562 125L554 131Z"/><path class="d-arrow" d="M406 119L398 125L406 131Z"/><text class="d-label" style="--i:3" x="480" y="113" text-anchor="middle">save / read rows</text>
+<g class="d-node chest" style="--i:3"><rect x="560" y="95" width="190" height="60"/><text class="d-text" x="655" y="131" text-anchor="middle">Events DB</text></g>
+<path class="d-line" style="--i:3" d="M655 155V175"/>
+<g class="d-note" style="--i:3"><rect x="560" y="175" width="190" height="116"/><text class="d-note-t" x="572" y="195">events table</text><text class="d-mono" x="572" y="217">account_id, time,</text><text class="d-mono" x="572" y="235">  event_id  PK</text><text class="d-mono" x="572" y="253">actor, action,</text><text class="d-mono" x="572" y="271">  target</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 125H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M90 125H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = recording an event, cyan = looking events up.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why does the sender make the event id?</strong> If we made it, a retry after a timeout would be stored twice.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-04-audit-log-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we never lose an event, and never slow the app?</h4>
+            <p>If every user action waits for a database insert, logging makes the app slower. And events that arrive while the database is failing over are gone.</p>
+            <ol class="options">
+              <li><strong>Insert during the request.</strong> The app waits, and events are lost when the database is down.</li>
+              <li><strong>Write to a local file, ship it later.</strong> Fast, but a dead machine takes its unshipped lines with it.</li>
+              <li class="pick"><strong>Queue, then insert in batches.</strong><span class="pick-tag">Pick</span> Instant reply.</li>
+            </ol>
+            <p>The ingest service puts the event on a <dfn class="term" title="A line of messages waiting to be handled, in order. The sender drops a message and moves on.">queue</dfn> and answers 202. The queue keeps copies on several machines, so an accepted event survives a crash. A <dfn class="term" title="A program that takes messages off a queue and does the slow work.">worker</dfn> pulls up to 500 events (assumed) and inserts them in one go. A repeated id is skipped, so retries do no harm. If the database is down, events wait in the queue. If the queue is down, ingest answers 503 and the sender retries from a small buffer.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we keep lookups fast as the table grows?</h4>
+            <p>At about 0.5 KB an event (assumed), 20 million a day is 10 GB a day, or 300 GB a month. A year is over 3 TB in one table.</p>
+            <ol class="options">
+              <li><strong>One big table.</strong> One huge index, and deleting old rows is slow.</li>
+              <li><strong>Split by account across machines.</strong> Scales far, but more than we need yet.</li>
+              <li class="pick"><strong>One partition per month.</strong><span class="pick-tag">Pick</span> Small indexes, easy to drop.</li>
+            </ol>
+            <p>A <dfn class="term" title="One slice of a big table, kept as its own smaller table. Here, one month of events.">partition</dfn> holds one month. A query with a time window touches only the months it covers. When the retention period ends (12 months, assumed), dropping a month is one quick step. Queries read a <dfn class="term" title="A live copy of a database on another machine. It can answer reads and take over if the main one dies.">replica</dfn>, so heavy lookups never slow inserts. A few seconds of lag is fine for reviewing history.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> sends writes to the ingest service and reads to the query service. They are split because the steady stream of writes must never wait behind slow, bursty queries. Permissions keep it append-only: only the worker can insert, the query service can only read, and nobody can update or delete. If the primary dies, the replica takes over.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-04-audit-log-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final audit log. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 640" role="img" aria-labelledby="2026-12-04-audit-log-d2-t 2026-12-04-audit-log-d2-d">
+                <title id="2026-12-04-audit-log-d2-t">Final audit log</title>
+                <desc id="2026-12-04-audit-log-d2-d">The client talks to an API gateway. POST /events goes to the ingest service, which puts the event on a queue. A worker pulls batches from the queue and inserts them into the events database, which is split into monthly partitions. GET /events goes to the query service, which reads the database replica. Signs show what the queue and the database hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="330" width="80" height="60"/><text class="d-text" x="50" y="366" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 360H110"/><path class="d-arrow" d="M104 354L112 360L104 366Z"/><path class="d-arrow" d="M96 354L88 360L96 366Z"/>
+<g class="d-node" style="--i:1"><rect x="110" y="40" width="90" height="560"/><text class="d-text" x="155" y="320" text-anchor="middle">API</text><text class="d-text" x="155" y="338" text-anchor="middle">gateway</text><text class="d-item" x="118" y="366">- one door</text><text class="d-item" x="118" y="386">- by path</text></g>
+<path class="d-edge accent" style="--i:2" d="M200 110H320"/><path class="d-arrow accent" d="M314 104L322 110L314 116Z"/><path class="d-arrow accent" d="M206 104L198 110L206 116Z"/><text class="d-label" style="--i:2" x="260" y="98" text-anchor="middle">POST /events</text>
+<g class="d-node cmd" style="--i:3"><rect x="320" y="60" width="180" height="130"/><text class="d-text" x="410" y="88" text-anchor="middle">Ingest</text><text class="d-text" x="410" y="106" text-anchor="middle">service</text><text class="d-item" x="332" y="134">- check the fields</text><text class="d-item" x="332" y="154">- queue it, reply 202</text><text class="d-item" x="332" y="174">- 503 if queue is down</text></g>
+<path class="d-edge accent" style="--i:4" d="M500 78H590"/><path class="d-arrow accent" d="M584 72L592 78L584 84Z"/><text class="d-label" style="--i:4" x="545" y="66" text-anchor="middle">queue it</text>
+<g class="d-node furnace" style="--i:4"><rect x="590" y="60" width="160" height="66"/><text class="d-text" x="670" y="90" text-anchor="middle">Queue</text><text class="d-sub" x="670" y="108" text-anchor="middle">copies on 3 machines</text></g>
+<path class="d-line" style="--i:4" d="M670 126V146"/>
+<g class="d-note" style="--i:4"><rect x="560" y="146" width="190" height="100"/><text class="d-note-t" x="572" y="166">queue: new events</text><text class="d-mono" x="572" y="188">msg  event_id, time,</text><text class="d-mono" x="572" y="206">  account, actor,</text><text class="d-mono" x="572" y="224">  action, target</text></g>
+<path class="d-edge accent" style="--i:5" d="M590 108H545V270H500"/><path class="d-arrow accent" d="M596 102L588 108L596 114Z"/><path class="d-arrow accent" d="M506 264L498 270L506 276Z"/><text class="d-label" style="--i:5" x="539" y="215" text-anchor="end">pull batch</text>
+<g class="d-node furnace" style="--i:6"><rect x="320" y="230" width="180" height="130"/><text class="d-text" x="410" y="258" text-anchor="middle">Worker</text><text class="d-item" x="332" y="286">- take up to 500 events</text><text class="d-item" x="332" y="306">- insert them in one go</text><text class="d-item" x="332" y="326">- skip a repeated id</text><text class="d-item" x="332" y="346">- only one who inserts</text></g>
+<path class="d-edge accent" style="--i:7" d="M500 322H590"/><path class="d-arrow accent" d="M584 316L592 322L584 328Z"/><text class="d-label" style="--i:7" x="545" y="310" text-anchor="middle">batch insert</text>
+<g class="d-node chest" style="--i:7"><rect x="590" y="290" width="160" height="66"/><text class="d-text" x="670" y="318" text-anchor="middle">Events DB</text><text class="d-sub" x="670" y="336" text-anchor="middle">primary + replica</text></g>
+<path class="d-line" style="--i:7" d="M670 356V376"/>
+<g class="d-note" style="--i:7"><rect x="560" y="376" width="190" height="130"/><text class="d-note-t" x="572" y="396">events (a month each)</text><text class="d-mono" x="572" y="418">account_id, time,</text><text class="d-mono" x="572" y="436">  event_id  PK</text><text class="d-mono" x="572" y="454">actor, action,</text><text class="d-mono" x="572" y="472">  target</text><text class="d-mono" x="572" y="490">keep 12 months</text></g>
+<path class="d-edge accent" style="--i:8" d="M200 480H320"/><path class="d-arrow accent" d="M314 474L322 480L314 486Z"/><path class="d-arrow accent" d="M206 474L198 480L206 486Z"/><text class="d-label" style="--i:8" x="260" y="468" text-anchor="middle">GET /events</text>
+<g class="d-node cmd" style="--i:9"><rect x="320" y="420" width="180" height="130"/><text class="d-text" x="410" y="448" text-anchor="middle">Query</text><text class="d-text" x="410" y="466" text-anchor="middle">service</text><text class="d-item" x="332" y="494">- filter by actor, time</text><text class="d-item" x="332" y="514">- newest first, 50 a page</text><text class="d-item" x="332" y="534">- read only, no deletes</text></g>
+<path class="d-edge accent" style="--i:10" d="M500 440H525V345H590"/><path class="d-arrow accent" d="M584 339L592 345L584 351Z"/><path class="d-arrow accent" d="M506 434L498 440L506 446Z"/><text class="d-label" style="--i:10" x="515" y="402" text-anchor="end">read rows</text>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 360H155V110H410V78H590"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.4;0.7;1" calcMode="linear" path="M590 108H545V270H410V322H590"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.4;0.41;0.69;0.7;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M90 360H155V480H410V440H525V345H590"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = recording: queue the event, then a worker inserts a batch. Cyan = looking up: the query service reads the replica.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Chain a fingerprint of each event into the next, so any edit is detectable.</li>
+              <li>Move old months to cheap file storage instead of dropping them.</li>
+              <li>Add a search index for free-text lookups.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-04-audit-log-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>What if the same event arrives twice?</dt><dd>It has the same event id, so the insert skips it.</dd></div>
+            <div><dt>How do you stop someone editing events?</dt><dd>Only the worker can insert; nobody can update or delete. To go further, chain fingerprints.</dd></div>
+            <div><dt>Do we need a cache?</dt><dd>No. Reads are rare and rarely repeated, so a cache would mostly miss.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Making the user's action wait for the log write.</li>
+            <li>Letting services update rows. A wrong event is fixed by adding a new one.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Say "append-only" early. It is what sets an audit log apart from an ordinary log.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>Traffic, event size, the batch of 500, 12 months and 50 per page are assumptions. Many answers use a stream or a column store instead; several designs are valid.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://www.postgresql.org/docs/current/ddl-partitioning.html">PostgreSQL docs, table partitioning</a>; <a href="https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-log-file-validation-intro.html">AWS CloudTrail docs, log file integrity validation</a>. This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-03-like-button" data-topic="Like button" data-domain="Counters &amp; limits" data-date="2026-12-03" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
