@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-05-blog-search"><time datetime="2026-12-05">2026-12-05</time><span>Blog search: inverted index in shards, updated through a queue</span></a></li>
         <li><a href="#2026-12-04-audit-log"><time datetime="2026-12-04">2026-12-04</time><span>Audit log: queue the events, insert in batches, never edit</span></a></li>
         <li><a href="#2026-12-03-like-button"><time datetime="2026-12-03">2026-12-03</time><span>Like button: one row per pair, count split into slots</span></a></li>
         <li><a href="#2026-12-02-follow-system"><time datetime="2026-12-02">2026-12-02</time><span>Follow system: one row per pair, counts kept beside it</span></a></li>
@@ -466,6 +467,250 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-05-blog-search" data-topic="Blog search" data-domain="Search" data-date="2026-12-05" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Search</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-05">5 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design blog search</h2>
+        <p class="lede">You type "chocolate cake" into a recipe blog's search box and expect the best matching posts in a blink. Design the search behind that box.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-05-blog-search-sec-functional">Features</a>
+          <a href="#2026-12-05-blog-search-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-05-blog-search-sec-entities">Entities</a>
+          <a href="#2026-12-05-blog-search-sec-api">API</a>
+          <a href="#2026-12-05-blog-search-sec-hld">Design</a>
+          <a href="#2026-12-05-blog-search-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-05-blog-search-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">8 terms used below</span></summary>
+          <dl>
+            <div><dt>Cursor</dt><dd>A bookmark the server hands back with a page of results. Send it back to get the next page.</dd></div>
+            <div><dt>Inverted index</dt><dd>Like the index at the back of a textbook: each word points to the posts that contain it.</dd></div>
+            <div><dt>Relevance</dt><dd>A score for how well a post matches the search. The highest scores are shown first.</dd></div>
+            <div><dt>Shard</dt><dd>One slice of a big collection, kept on its own machine. Each shard holds only some of the posts.</dd></div>
+            <div><dt>Cache</dt><dd>A small, fast store of answers we already worked out, so the next identical question is quick.</dd></div>
+            <div><dt>Queue</dt><dd>A line of messages waiting to be handled. The sender drops a message and moves on.</dd></div>
+            <div><dt>Worker</dt><dd>A program that takes messages off a queue and does the slow work.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-05-blog-search-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Search posts by words and get the best matches first, a page at a time.</li>
+            <li>Publish a post and have it show up in search.</li>
+          </ul>
+          <p class="out">Out of scope: typo fixing, autocomplete, personal rankings, searching images.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-05-blog-search-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Fast answers.</strong> Searchers give up after a second or so, so aim for about 200 ms.</li>
+            <li><strong>Good ranking.</strong> A list of every post containing "cake" in random order is useless. The best match must come first.</li>
+            <li><strong>Fresh.</strong> An author expects a new post to be searchable within a couple of minutes.</li>
+            <li><strong>Keeps up with growth.</strong> Posts only pile up, and search must stay fast.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-05-blog-search-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Post:</strong> id, author, title, body and publish time.</li>
+            <li><strong>Index entry:</strong> a word, plus the list of posts that contain it.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-05-blog-search-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/search?q=chocolate+cake&amp;cursor=…</code></div>
+              <p>One page of 10 results, best first, plus a <dfn class="term" title="A bookmark the server hands back with a page of results. Send it back to get the next page.">cursor</dfn> for the next page. 400 if <code>q</code> is empty.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "results": [ { "post_id": "p_42",
+  "title": "Easy chocolate cake",
+  "snippet": "Mix the flour and…" } ],
+  "next_cursor": "c_10" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/posts</code></div>
+              <p>Publish a post. The author comes from the auth token. 400 for an empty title, 413 if the body is over 100 KB (assumed). Edits use <code>PUT /posts/{id}</code> the same way.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "title": "Easy chocolate cake",
+  "body": "Mix the flour and…" }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "post_id": "p_42" }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-05-blog-search-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 5 million posts and 20 searches a second at peak. Servers are identical, keep no data, and sit behind a load balancer. The posts database is the source of truth.</p>
+            <h4>1. Publish a post</h4>
+            <p>The app server saves the post and the database hands out its id. Then it adds the post to the search index.</p>
+            <h4>2. Search</h4>
+            <p>Scanning every post for "cake" means reading 5 million rows, which takes seconds. Instead we keep an <dfn class="term" title="Like the index at the back of a textbook: each word points to the posts that contain it.">inverted index</dfn>. For "chocolate cake" we fetch the post list for each word and keep the posts on both lists.</p>
+            <p>Then we sort by <dfn class="term" title="A score for how well a post matches the search. The highest scores are shown first.">relevance</dfn>. A post scores higher when the word appears often, appears in the title, or is rare across all posts. A common formula for this is BM25. The index also keeps each post's title and a short snippet, so showing results needs no trip to the database.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: posts</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>post_id</td><td>bigint</td><td>primary key, from a database sequence</td></tr>
+                  <tr><td>author_id, title, body, published_at</td><td>text, timestamp</td><td>the full post</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple blog search. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 460" role="img" aria-labelledby="2026-12-05-blog-search-d1-t 2026-12-05-blog-search-d1-d">
+                <title id="2026-12-05-blog-search-d1-t">Simple blog search</title>
+                <desc id="2026-12-05-blog-search-d1-d">The client talks to an app server. The app server saves posts in the posts database and adds and searches words in the search index. Signs show what each store holds.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="160" width="80" height="60"/><text class="d-text" x="50" y="196" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 190H200"/><path class="d-arrow" d="M194 184L202 190L194 196Z"/><path class="d-arrow" d="M96 184L88 190L96 196Z"/><text class="d-label" style="--i:1" x="145" y="178" text-anchor="middle">POST / GET</text>
+<g class="d-node cmd" style="--i:2"><rect x="200" y="150" width="200" height="110"/><text class="d-text" x="300" y="178" text-anchor="middle">App server</text><text class="d-item" x="212" y="204">- save a new post</text><text class="d-item" x="212" y="224">- add its words to index</text><text class="d-item" x="212" y="244">- search by words</text></g>
+<path class="d-edge" style="--i:3" d="M400 175H480V88H570"/><path class="d-arrow" d="M564 82L572 88L564 94Z"/><path class="d-arrow" d="M406 169L398 175L406 181Z"/><text class="d-label" style="--i:3" x="440" y="163" text-anchor="middle">save post</text>
+<g class="d-node chest" style="--i:3"><rect x="570" y="55" width="180" height="66"/><text class="d-text" x="660" y="83" text-anchor="middle">Posts DB</text><text class="d-sub" x="660" y="101" text-anchor="middle">source of truth</text></g>
+<path class="d-line" style="--i:3" d="M660 121V141"/>
+<g class="d-note" style="--i:3"><rect x="570" y="141" width="180" height="96"/><text class="d-note-t" x="582" y="161">posts table</text><text class="d-mono" x="582" y="183">post_id  PK</text><text class="d-mono" x="582" y="201">author_id, title,</text><text class="d-mono" x="582" y="219">  body, published_at</text></g>
+<path class="d-edge" style="--i:4" d="M400 235H480V313H570"/><path class="d-arrow" d="M564 307L572 313L564 319Z"/><path class="d-arrow" d="M406 229L398 235L406 241Z"/><text class="d-label" style="--i:4" x="440" y="223" text-anchor="middle">add / find</text>
+<g class="d-node chest" style="--i:4"><rect x="570" y="280" width="180" height="66"/><text class="d-text" x="660" y="308" text-anchor="middle">Search index</text><text class="d-sub" x="660" y="326" text-anchor="middle">words to posts</text></g>
+<path class="d-line" style="--i:4" d="M660 346V366"/>
+<g class="d-note" style="--i:4"><rect x="570" y="366" width="180" height="78"/><text class="d-note-t" x="582" y="386">inverted index</text><text class="d-mono" x="582" y="408">word -> post ids</text><text class="d-mono" x="582" y="426">post: title, snippet</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 190H300V175H480V88H570"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M90 190H300V235H480V313H570"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = publishing a post, cyan = searching.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why a separate search index, not the posts database?</strong> Database indexes are built for exact lookups, not for ranking by words. And since the posts database stays the source of truth, a lost index can always be rebuilt.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-05-blog-search-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we keep search fast as posts grow?</h4>
+            <p>One machine eventually cannot hold the whole index in memory, and if it dies, search is gone.</p>
+            <ol class="options">
+              <li><strong>One index machine.</strong> Simple, but slows down as it grows, and it is a single point of failure.</li>
+              <li><strong>Only add a cache.</strong> Helps repeated searches, but the first search of each is still slow.</li>
+              <li class="pick"><strong>Shards, plus a small cache.</strong><span class="pick-tag">Pick</span> Each part stays small.</li>
+            </ol>
+            <p>We split posts across <dfn class="term" title="One slice of a big collection, kept on its own machine. Each shard holds only some of the posts.">shards</dfn> by <code>post_id</code>, and each shard has 2 copies. The search service asks every shard at once. Each returns its best 10 and the service merges them. If one copy dies, the other answers. A <dfn class="term" title="A small, fast store of answers we already worked out, so the next identical question is quick.">cache</dfn> keeps popular searches: the key is the cleaned-up query plus page, the value is the result list, and it expires after 60 seconds. The service checks it first and fills it on a miss. If the cache dies, searches just go to the shards. Slightly old results are fine here.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do new posts show up without slowing publishing?</h4>
+            <p>Updating the index is slow work, and the index can be down when an author hits publish.</p>
+            <ol class="options">
+              <li><strong>Rebuild the index every night.</strong> Easy, but posts are invisible for up to a day.</li>
+              <li><strong>Update the index in the publish request.</strong> The author waits, and a down index breaks publishing.</li>
+              <li class="pick"><strong>Queue, then update.</strong><span class="pick-tag">Pick</span> Publishing stays fast.</li>
+            </ol>
+            <p>The post service saves the post, puts a message on a <dfn class="term" title="A line of messages waiting to be handled. The sender drops a message and moves on.">queue</dfn> and answers 201. An indexer <dfn class="term" title="A program that takes messages off a queue and does the slow work.">worker</dfn> splits the text into words and updates the right shard. Each message carries a version number, and the worker ignores a version older than the one it has, so retries and late messages are harmless. If the queue is down, the post is still saved and the message is retried.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> sends publishes to the post service and searches to the search service. They are split because searches vastly outnumber publishes, so the read side can be run and scaled on its own. The posts database has a replica that takes over if the primary dies.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-05-blog-search-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final blog search. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 960" role="img" aria-labelledby="2026-12-05-blog-search-d2-t 2026-12-05-blog-search-d2-d">
+                <title id="2026-12-05-blog-search-d2-t">Final blog search</title>
+                <desc id="2026-12-05-blog-search-d2-d">The client talks to an API gateway. POST /posts goes to the post service, which saves the post in the posts database and puts a message on a queue. An indexer worker pulls messages and updates the search index. GET /search goes to the search service, which checks the cache first and on a miss asks the shards of the search index. Signs show what each store holds.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="480" width="80" height="60"/><text class="d-text" x="50" y="516" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 510H110"/><path class="d-arrow" d="M104 504L112 510L104 516Z"/><path class="d-arrow" d="M96 504L88 510L96 516Z"/>
+<g class="d-node" style="--i:1"><rect x="110" y="40" width="90" height="900"/><text class="d-text" x="155" y="480" text-anchor="middle">API</text><text class="d-text" x="155" y="498" text-anchor="middle">gateway</text><text class="d-item" x="118" y="526">- one door</text><text class="d-item" x="118" y="546">- by path</text></g>
+<path class="d-edge accent" style="--i:2" d="M200 110H300"/><path class="d-arrow accent" d="M294 104L302 110L294 116Z"/><path class="d-arrow accent" d="M206 104L198 110L206 116Z"/><text class="d-label" style="--i:2" x="250" y="98" text-anchor="middle">POST /posts</text>
+<g class="d-node cmd" style="--i:3"><rect x="300" y="60" width="180" height="110"/><text class="d-text" x="390" y="88" text-anchor="middle">Post service</text><text class="d-item" x="312" y="114">- save the post</text><text class="d-item" x="312" y="134">- queue a message</text><text class="d-item" x="312" y="154">- reply 201 Created</text></g>
+<path class="d-edge accent" style="--i:4" d="M480 88H580"/><path class="d-arrow accent" d="M574 82L582 88L574 94Z"/><text class="d-label" style="--i:4" x="530" y="76" text-anchor="middle">save post</text>
+<g class="d-node chest" style="--i:4"><rect x="580" y="55" width="170" height="66"/><text class="d-text" x="665" y="83" text-anchor="middle">Posts DB</text><text class="d-sub" x="665" y="101" text-anchor="middle">primary + replica</text></g>
+<path class="d-line" style="--i:4" d="M665 121V141"/>
+<g class="d-note" style="--i:4"><rect x="580" y="141" width="170" height="116"/><text class="d-note-t" x="592" y="161">posts table</text><text class="d-mono" x="592" y="183">post_id  PK</text><text class="d-mono" x="592" y="201">author_id, title,</text><text class="d-mono" x="592" y="219">  body,</text><text class="d-mono" x="592" y="237">  published_at</text></g>
+<path class="d-edge accent" style="--i:5" d="M480 150H525V322H580"/><path class="d-arrow accent" d="M574 316L582 322L574 328Z"/><text class="d-label" style="--i:5" x="513" y="240" text-anchor="end">post saved</text>
+<g class="d-node furnace" style="--i:5"><rect x="580" y="297" width="170" height="66"/><text class="d-text" x="665" y="325" text-anchor="middle">Queue</text><text class="d-sub" x="665" y="343" text-anchor="middle">copies on 3 machines</text></g>
+<path class="d-line" style="--i:5" d="M665 363V383"/>
+<g class="d-note" style="--i:5"><rect x="580" y="383" width="170" height="98"/><text class="d-note-t" x="592" y="403">queue: post saved</text><text class="d-mono" x="592" y="425">post_id, version,</text><text class="d-mono" x="592" y="443">  title, body,</text><text class="d-mono" x="592" y="461">  published_at</text></g>
+<path class="d-edge accent" style="--i:6" d="M580 350H480"/><path class="d-arrow accent" d="M486 344L478 350L486 356Z"/><text class="d-label" style="--i:6" x="530" y="368" text-anchor="middle">pull</text>
+<g class="d-node furnace" style="--i:6"><rect x="300" y="290" width="180" height="150"/><text class="d-text" x="390" y="318" text-anchor="middle">Indexer</text><text class="d-text" x="390" y="336" text-anchor="middle">worker</text><text class="d-item" x="312" y="364">- take a message</text><text class="d-item" x="312" y="384">- split text into words</text><text class="d-item" x="312" y="404">- update the right shard</text><text class="d-item" x="312" y="424">- skip older versions</text></g>
+<path class="d-edge accent" style="--i:7" d="M480 420H550V545H580"/><path class="d-arrow accent" d="M574 539L582 545L574 551Z"/><text class="d-label" style="--i:7" x="515" y="408" text-anchor="middle">index it</text>
+<g class="d-node chest" style="--i:7"><rect x="580" y="520" width="170" height="66"/><text class="d-text" x="665" y="548" text-anchor="middle">Search index</text><text class="d-sub" x="665" y="566" text-anchor="middle">shards, 2 copies</text></g>
+<path class="d-line" style="--i:7" d="M665 586V606"/>
+<g class="d-note" style="--i:7"><rect x="580" y="606" width="170" height="134"/><text class="d-note-t" x="592" y="626">index (per shard)</text><text class="d-mono" x="592" y="648">word -> post ids</text><text class="d-mono" x="592" y="666">post: title,</text><text class="d-mono" x="592" y="684">  snippet</text><text class="d-mono" x="592" y="702">split by post_id</text><text class="d-mono" x="592" y="720">2 copies of each</text></g>
+<path class="d-edge accent" style="--i:8" d="M200 660H300"/><path class="d-arrow accent" d="M294 654L302 660L294 666Z"/><path class="d-arrow accent" d="M206 654L198 660L206 666Z"/><text class="d-label" style="--i:8" x="250" y="648" text-anchor="middle">GET /search</text>
+<g class="d-node cmd" style="--i:9"><rect x="300" y="600" width="180" height="130"/><text class="d-text" x="390" y="628" text-anchor="middle">Search</text><text class="d-text" x="390" y="646" text-anchor="middle">service</text><text class="d-item" x="312" y="674">- check cache first</text><text class="d-item" x="312" y="694">- ask every shard</text><text class="d-item" x="312" y="714">- merge, rank top 10</text></g>
+<path class="d-edge accent" style="--i:10" d="M480 640H535V570H580"/><path class="d-arrow accent" d="M574 564L582 570L574 576Z"/><path class="d-arrow accent" d="M486 634L478 640L486 646Z"/><text class="d-label" style="--i:10" x="507" y="628" text-anchor="middle">query</text>
+<path class="d-edge accent" style="--i:11" d="M480 700H555V803H580"/><path class="d-arrow accent" d="M574 797L582 803L574 809Z"/><path class="d-arrow accent" d="M486 694L478 700L486 706Z"/><text class="d-label" style="--i:11" x="517" y="688" text-anchor="middle">look up</text>
+<g class="d-node gem" style="--i:11"><rect x="580" y="770" width="170" height="66"/><text class="d-text" x="665" y="798" text-anchor="middle">Cache</text><text class="d-sub" x="665" y="816" text-anchor="middle">popular searches</text></g>
+<path class="d-line" style="--i:11" d="M665 836V856"/>
+<g class="d-note" style="--i:11"><rect x="580" y="856" width="170" height="86"/><text class="d-note-t" x="592" y="876">cache</text><text class="d-mono" x="592" y="898">query+page -> results</text><text class="d-mono" x="592" y="916">TTL 60 seconds</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 510H155V110H390V150H525V322H580"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.4;0.7;1" calcMode="linear" path="M580 350H390V420H550V545H580"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.4;0.41;0.69;0.7;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M90 510H155V660H390V640H535V570H580"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = publishing: save the post, queue it, a worker updates the index. Cyan = searching: check the cache, then ask the shards.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Typo tolerance, so "choclate" still finds chocolate.</li>
+              <li>Autocomplete suggestions as the user types.</li>
+              <li>Boost newer or more-read posts in the ranking.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-05-blog-search-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>How do you match an exact phrase?</dt><dd>Store each word's position in the post, then check the words sit side by side.</dd></div>
+            <div><dt>What if the index and the database disagree?</dt><dd>The database wins. Re-send the post, or rebuild the index from it.</dd></div>
+            <div><dt>Why not just use SQL <code>LIKE</code>?</dt><dd>It scans every row and cannot rank. Fine for a few thousand posts, not millions.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Searching the posts table directly and calling it done.</li>
+            <li>Updating the index inside the publish request.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Explain the inverted index as the index at the back of a book. It shows you understand why search is fast.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>Traffic, 10 per page, 60 seconds, 2 copies and the 100 KB limit are assumptions. Many answers simply use a search engine such as Elasticsearch or OpenSearch, or a database's built-in text search at small scale; several designs are valid.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://www.elastic.co/guide/en/elasticsearch/reference/current/scalability.html">Elasticsearch docs, scalability and resilience</a>; <a href="https://en.wikipedia.org/wiki/Okapi_BM25">Wikipedia, Okapi BM25</a>. This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-04-audit-log" data-topic="Audit log" data-domain="Write-heavy logging" data-date="2026-12-04" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
