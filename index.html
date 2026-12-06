@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-06-coupon-redemption"><time datetime="2026-12-06">2026-12-06</time><span>Coupon redemption: one conditional update guards the limit</span></a></li>
         <li><a href="#2026-12-05-blog-search"><time datetime="2026-12-05">2026-12-05</time><span>Blog search: inverted index in shards, updated through a queue</span></a></li>
         <li><a href="#2026-12-04-audit-log"><time datetime="2026-12-04">2026-12-04</time><span>Audit log: queue the events, insert in batches, never edit</span></a></li>
         <li><a href="#2026-12-03-like-button"><time datetime="2026-12-03">2026-12-03</time><span>Like button: one row per pair, count split into slots</span></a></li>
@@ -467,6 +468,243 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-06-coupon-redemption" data-topic="Coupon redemption" data-domain="Counters &amp; limits" data-date="2026-12-06" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Counters &amp; limits</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-06">6 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design a coupon redemption system</h2>
+        <p class="lede">At checkout you type SAVE20 and the price drops by 20%. The shop says "first 1,000 people only". Design the part that hands out these codes and never hands out one too many.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-06-coupon-redemption-sec-functional">Features</a>
+          <a href="#2026-12-06-coupon-redemption-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-06-coupon-redemption-sec-entities">Entities</a>
+          <a href="#2026-12-06-coupon-redemption-sec-api">API</a>
+          <a href="#2026-12-06-coupon-redemption-sec-hld">Design</a>
+          <a href="#2026-12-06-coupon-redemption-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-06-coupon-redemption-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">7 terms used below</span></summary>
+          <dl>
+            <div><dt>Idempotent</dt><dd>Doing it twice has the same result as doing it once. Sending the same redeem request again does not use up a second coupon.</dd></div>
+            <div><dt>Transaction</dt><dd>A group of database changes that either all happen or none do.</dd></div>
+            <div><dt>Race condition</dt><dd>A bug that appears only when two requests run at the same moment and step on each other.</dd></div>
+            <div><dt>Hot row</dt><dd>One database row that many requests try to change at the same moment. They queue up behind each other.</dd></div>
+            <div><dt>Cache</dt><dd>A small, very fast store for answers we would otherwise look up again and again. Checked first, before the slower database. A TTL ("time to live") is how long an entry may stay.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It can answer reads and take over if the main one dies.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-06-coupon-redemption-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Create a coupon with a discount, a use limit and an expiry date.</li>
+            <li>Check whether a code works.</li>
+            <li>Redeem a code on an order, once per user.</li>
+          </ul>
+          <p class="out">Out of scope: prices, payments, fraud checks, stacking several coupons.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-06-coupon-redemption-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Never over the limit.</strong> If the limit is 1,000, then 1,000 is the most, even when 5,000 people click in the same second.</li>
+            <li><strong>One use per person.</strong> A double click or a retry must not count twice.</li>
+            <li><strong>Fast checks in a spike.</strong> Every cart page checks a code, and a flash sale points everyone at one code.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-06-coupon-redemption-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Coupon:</strong> the code, the discount, the limit, how many are used so far, the expiry.</li>
+            <li><strong>Redemption:</strong> which user used which code, on which order.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-06-coupon-redemption-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/coupons</code></div>
+              <p>Create a coupon. 409 Conflict if the code already exists.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "code": "SAVE20",
+  "percent_off": 20,
+  "max_redemptions": 1000,
+  "expires_at": "2026-12-31T23:59:59Z" }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "code": "SAVE20" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/coupons/{code}</code></div>
+              <p>Is it usable? 404 if unknown, 410 Gone if expired or used up.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "percent_off": 20 }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/coupons/{code}/redemptions</code></div>
+              <p>Redeem for an order. The user comes from the auth token. It is <dfn class="term" title="Doing it twice has the same result as doing it once.">idempotent</dfn> per order: a retry gets the same 201. A different order by the same user gets 409. Sold out or expired gets 410.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "order_id": "o_91" }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "percent_off": 20 }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-06-coupon-redemption-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 1 million orders a day, which is about 12 a second, and a flash sale that sends 5,000 attempts a second at one code. One database handles the first easily, so no sharding yet. Servers are identical, keep no data, and sit behind a load balancer.</p>
+            <h4>1. Create a coupon</h4>
+            <p>One row per coupon. The code is the key, so the database itself refuses a duplicate. A marketer types the code; random codes would be long random strings.</p>
+            <h4>2. Check a code</h4>
+            <p>Read the row. The code works if it has not expired and the used count is below the limit.</p>
+            <h4>3. Redeem a code</h4>
+            <p>Two steps in one <dfn class="term" title="A group of database changes that either all happen or none do.">transaction</dfn>. First insert a row for the pair (code, user): the key refuses a second one. Then add 1 to the coupon's used count, but only while it is under the limit and not expired. If no row changed, undo everything and answer 410.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Tables: coupons, redemptions</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>coupons.code</td><td>text</td><td>primary key</td></tr>
+                  <tr><td>coupons.percent_off, max_redemptions, redeemed_count, expires_at</td><td>int, int, int, timestamp</td><td>the limit check reads these</td></tr>
+                  <tr><td>redemptions.code, user_id</td><td>text, text</td><td>primary key together; one use per person</td></tr>
+                  <tr><td>redemptions.order_id, created_at</td><td>text, timestamp</td><td>lets a retry find its own row</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple coupon redemption. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 330" role="img" aria-labelledby="2026-12-06-coupon-redemption-d1-t 2026-12-06-coupon-redemption-d1-d">
+                <title id="2026-12-06-coupon-redemption-d1-t">Simple coupon redemption</title>
+                <desc id="2026-12-06-coupon-redemption-d1-d">The client talks to an app server, which reads coupon rows and, to redeem, inserts a redemption row and adds to the used count in one database. A sign shows what the database holds.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="95" width="80" height="60"/><text class="d-text" x="50" y="131" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 125H200"/><path class="d-arrow" d="M194 119L202 125L194 131Z"/><path class="d-arrow" d="M96 119L88 125L96 131Z"/><text class="d-label" style="--i:1" x="145" y="113" text-anchor="middle">GET / POST</text>
+<g class="d-node cmd" style="--i:2"><rect x="200" y="70" width="200" height="110"/><text class="d-text" x="300" y="100" text-anchor="middle">App server</text><text class="d-item" x="212" y="126">- create, check a code</text><text class="d-item" x="212" y="146">- insert the redemption</text><text class="d-item" x="212" y="166">- add 1 if under limit</text></g>
+<path class="d-edge" style="--i:3" d="M400 125H560"/><path class="d-arrow" d="M554 119L562 125L554 131Z"/><path class="d-arrow" d="M406 119L398 125L406 131Z"/><text class="d-label" style="--i:3" x="480" y="113" text-anchor="middle">save / read rows</text>
+<g class="d-node chest" style="--i:3"><rect x="560" y="95" width="190" height="60"/><text class="d-text" x="655" y="131" text-anchor="middle">Coupon DB</text></g>
+<path class="d-line" style="--i:3" d="M655 155V175"/>
+<g class="d-note" style="--i:3"><rect x="560" y="175" width="190" height="136"/><text class="d-note-t" x="572" y="195">coupons, redemptions</text><text class="d-mono" x="572" y="217">coupons  code  PK</text><text class="d-mono" x="572" y="235">  max, redeemed_count</text><text class="d-mono" x="572" y="253">redemptions  code,</text><text class="d-mono" x="572" y="271">  user_id  PK</text><text class="d-mono" x="572" y="289">  order_id</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 125H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M90 125H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = redeeming a code, cyan = checking one.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why a redemptions table when the count is enough?</strong> The count says how many, not who. The row refuses a second use by one person and lets a retry find its own order.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-06-coupon-redemption-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we never go over the limit?</h4>
+            <p>Two shoppers can both see 999 of 1,000 used, and both take the last one. That is a <dfn class="term" title="A bug that appears only when two requests run at the same moment and step on each other.">race condition</dfn>.</p>
+            <ol class="options">
+              <li><strong>Read, check, then write.</strong> Simple, but the race gives 1,001 uses.</li>
+              <li><strong>Lock the row, then check.</strong> Safe, but shoppers wait in line.</li>
+              <li class="pick"><strong>One conditional update.</strong><span class="pick-tag">Pick</span> The database checks and adds in a single step.</li>
+            </ol>
+            <p>The statement is: add 1 to the count where the code matches, the count is below the limit and the coupon has not expired. Two shoppers cannot both win the last one, and a failure undoes the redemption row too. All attempts on one code queue on one <dfn class="term" title="One database row that many requests try to change at the same moment. They queue up behind each other.">hot row</dfn>, but each holds it only briefly, so a few thousand a second is plausible (an assumption).</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we keep checks fast in a spike?</h4>
+            <p>Shoppers check the same code again and again, and those reads should not fight redeems for the busy row.</p>
+            <ol class="options">
+              <li><strong>Ask the primary every time.</strong> Always fresh, but extra load on the hot row.</li>
+              <li class="pick"><strong>Cache the coupon facts.</strong><span class="pick-tag">Pick</span> Most checks never touch the database.</li>
+            </ol>
+            <p>The <dfn class="term" title="A small, very fast store for answers we would otherwise look up again and again. Checked first, before the slower database.">cache</dfn> maps a code to its discount, expiry and a sold-out flag, with a TTL of 10 seconds. The coupon service checks it first and, on a miss, reads a <dfn class="term" title="A live copy of a database on another machine. It can answer reads and take over if the main one dies.">replica</dfn> and fills the entry. Nothing clears it. A check up to 10 seconds old is fine as a preview; redeeming always decides on the primary. If the cache dies, checks go to the replica: slower, never wrong.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> splits traffic by path. Checks far outnumber redemptions, and redeeming must be exact, so they are separate services and checks scale on their own. If the primary dies, the replica takes over and redeems fail briefly with 503.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-06-coupon-redemption-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final coupon redemption system. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 620" role="img" aria-labelledby="2026-12-06-coupon-redemption-d2-t 2026-12-06-coupon-redemption-d2-d">
+                <title id="2026-12-06-coupon-redemption-d2-t">Final coupon redemption system</title>
+                <desc id="2026-12-06-coupon-redemption-d2-d">The client talks to an API gateway. Create and check requests go to the coupon service, which checks the cache first and reads or writes coupon rows in the database on a miss. Redeem requests go to the redeem service, which inserts a redemption row and adds to the used count in one transaction on the primary. Signs show what the database and cache hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="270" width="80" height="60"/><text class="d-text" x="50" y="306" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 300H110"/><path class="d-arrow" d="M104 294L112 300L104 306Z"/><path class="d-arrow" d="M96 294L88 300L96 306Z"/>
+<g class="d-node" style="--i:1"><rect x="110" y="40" width="90" height="540"/><text class="d-text" x="155" y="290" text-anchor="middle">API</text><text class="d-text" x="155" y="308" text-anchor="middle">gateway</text><text class="d-item" x="118" y="336">- one door</text><text class="d-item" x="118" y="356">- by path</text></g>
+<path class="d-edge" style="--i:2" d="M200 80H310"/><path class="d-arrow" d="M304 74L312 80L304 86Z"/><path class="d-arrow" d="M206 74L198 80L206 86Z"/><text class="d-label" style="--i:2" x="255" y="66" text-anchor="middle">POST /coupons</text>
+<path class="d-edge accent" style="--i:2" d="M200 150H310"/><path class="d-arrow accent" d="M304 144L312 150L304 156Z"/><path class="d-arrow accent" d="M206 144L198 150L206 156Z"/><text class="d-label" style="--i:2" x="255" y="124" text-anchor="middle">GET /coupons/</text><text class="d-label" style="--i:2" x="255" y="138" text-anchor="middle">{code}</text>
+<g class="d-node cmd" style="--i:3"><rect x="310" y="40" width="190" height="170"/><text class="d-text" x="405" y="68" text-anchor="middle">Coupon</text><text class="d-text" x="405" y="86" text-anchor="middle">service</text><text class="d-item" x="322" y="114">- create a coupon</text><text class="d-item" x="322" y="134">- check the cache first</text><text class="d-item" x="322" y="154">- on miss, read replica</text><text class="d-item" x="322" y="174">- fill the cache</text></g>
+<path class="d-edge accent" style="--i:4" d="M500 70H590"/><path class="d-arrow accent" d="M584 64L592 70L584 76Z"/><path class="d-arrow accent" d="M506 64L498 70L506 76Z"/><text class="d-label" style="--i:4" x="545" y="58" text-anchor="middle">check first</text>
+<g class="d-node gem" style="--i:4"><rect x="590" y="40" width="160" height="60"/><text class="d-text" x="670" y="66" text-anchor="middle">Cache</text><text class="d-sub" x="670" y="84" text-anchor="middle">coupon facts</text></g>
+<path class="d-line" style="--i:4" d="M670 100V120"/>
+<g class="d-note" style="--i:4"><rect x="565" y="120" width="185" height="116"/><text class="d-note-t" x="577" y="140">cache: coupons</text><text class="d-mono" x="577" y="162">key  code</text><text class="d-mono" x="577" y="180">val  percent_off,</text><text class="d-mono" x="577" y="198">  expires, sold_out</text><text class="d-mono" x="577" y="216">TTL  10 seconds</text></g>
+<path class="d-edge" style="--i:5" d="M500 190H525V290H590"/><path class="d-arrow" d="M584 284L592 290L584 296Z"/><path class="d-arrow" d="M506 184L498 190L506 196Z"/><text class="d-label" style="--i:5" x="519" y="250" text-anchor="end">on miss,</text><text class="d-label" style="--i:5" x="519" y="266" text-anchor="end">create</text>
+<g class="d-node chest" style="--i:5"><rect x="590" y="270" width="160" height="66"/><text class="d-text" x="670" y="300" text-anchor="middle">Coupon DB</text><text class="d-sub" x="670" y="318" text-anchor="middle">primary + replica</text></g>
+<path class="d-line" style="--i:5" d="M670 336V356"/>
+<g class="d-note" style="--i:5"><rect x="565" y="356" width="185" height="170"/><text class="d-note-t" x="577" y="376">coupons + redemptions</text><text class="d-mono" x="577" y="398">coupons  code  PK</text><text class="d-mono" x="577" y="416">  percent_off, max,</text><text class="d-mono" x="577" y="434">  redeemed_count,</text><text class="d-mono" x="577" y="452">  expires_at</text><text class="d-mono" x="577" y="470">redemptions  code,</text><text class="d-mono" x="577" y="488">  user_id  PK,</text><text class="d-mono" x="577" y="506">  order_id</text></g>
+<path class="d-edge" style="--i:6" d="M200 480H310"/><path class="d-arrow" d="M304 474L312 480L304 486Z"/><path class="d-arrow" d="M206 474L198 480L206 486Z"/><text class="d-label" style="--i:6" x="255" y="440" text-anchor="middle">POST /coupons/</text><text class="d-label" style="--i:6" x="255" y="454" text-anchor="middle">{code}/</text><text class="d-label" style="--i:6" x="255" y="468" text-anchor="middle">redemptions</text>
+<g class="d-node cmd" style="--i:7"><rect x="310" y="410" width="190" height="170"/><text class="d-text" x="405" y="438" text-anchor="middle">Redeem</text><text class="d-text" x="405" y="456" text-anchor="middle">service</text><text class="d-item" x="322" y="484">- insert (code, user)</text><text class="d-item" x="322" y="504">- add 1 if under limit</text><text class="d-item" x="322" y="524">- one transaction</text><text class="d-item" x="322" y="544">- 409 repeat, 410 full</text></g>
+<path class="d-edge" style="--i:8" d="M500 450H545V318H590"/><path class="d-arrow" d="M584 312L592 318L584 324Z"/><path class="d-arrow" d="M506 444L498 450L506 456Z"/><text class="d-label" style="--i:8" x="539" y="400" text-anchor="end">insert row,</text><text class="d-label" style="--i:8" x="539" y="416" text-anchor="end">add 1</text>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 300H155V480H405V450H545V318H590"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M90 300H155V150H405V70H590"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = redeeming: insert the (code, user) row and add 1 under the limit, in one transaction on the primary. Cyan = checking: cache first, replica on a miss.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Split a hot code's limit into several count rows, or hand out tickets from an in-memory counter, if one row is not enough.</li>
+              <li>Rate-limit attempts per user and per address to stop code guessing.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-06-coupon-redemption-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>Two people try the last coupon together?</dt><dd>One update changes a row. The other changes none, undoes its transaction and gets 410.</dd></div>
+            <div><dt>What if the order fails after redeeming?</dt><dd>Delete the redemption row and subtract 1 in one transaction, so the coupon is free again.</dd></div>
+            <div><dt>How do we stop code guessing?</dt><dd>Long random codes, and rate limits that answer 429.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Reading the count, checking it in app code, then writing it back.</li>
+            <li>Letting the cache decide a redemption.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Name the race first, then show the one statement that removes it.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>Traffic, the few-thousand-a-second figure and the 10-second TTL are assumptions. Many answers use an in-memory counter such as Redis for the hot code instead; both are valid.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://www.postgresql.org/docs/current/sql-update.html">PostgreSQL docs, UPDATE</a>; <a href="https://www.postgresql.org/docs/current/mvcc.html">PostgreSQL docs, concurrency control</a>. This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-05-blog-search" data-topic="Blog search" data-domain="Search" data-date="2026-12-05" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
