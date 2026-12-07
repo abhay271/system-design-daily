@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-07-image-hosting"><time datetime="2026-12-07">2026-12-07</time><span>Image hosting: direct upload, queued resizing, CDN delivery</span></a></li>
         <li><a href="#2026-12-06-coupon-redemption"><time datetime="2026-12-06">2026-12-06</time><span>Coupon redemption: one conditional update guards the limit</span></a></li>
         <li><a href="#2026-12-05-blog-search"><time datetime="2026-12-05">2026-12-05</time><span>Blog search: inverted index in shards, updated through a queue</span></a></li>
         <li><a href="#2026-12-04-audit-log"><time datetime="2026-12-04">2026-12-04</time><span>Audit log: queue the events, insert in batches, never edit</span></a></li>
@@ -468,6 +469,256 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-07-image-hosting" data-topic="Image hosting" data-domain="Media &amp; files" data-date="2026-12-07" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Media &amp; files</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-07">7 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design an image hosting site</h2>
+        <p class="lede">You upload a holiday photo and the site gives you a link. Paste the link in a chat and everyone sees the picture, big or small, almost at once.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-07-image-hosting-sec-functional">Features</a>
+          <a href="#2026-12-07-image-hosting-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-07-image-hosting-sec-entities">Entities</a>
+          <a href="#2026-12-07-image-hosting-sec-api">API</a>
+          <a href="#2026-12-07-image-hosting-sec-hld">Design</a>
+          <a href="#2026-12-07-image-hosting-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-07-image-hosting-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">7 terms used below</span></summary>
+          <dl>
+            <div><dt>Blob storage</dt><dd>A service built to keep big files, such as images and videos, cheaply and safely. S3 is the best-known one. It stores files by name, not as database rows.</dd></div>
+            <div><dt>Pre-signed URL</dt><dd>A web address with a temporary permission built in. Whoever holds it can upload one specific file until it expires.</dd></div>
+            <div><dt>CDN</dt><dd>Content delivery network: servers in many cities that keep copies of files, so each viewer gets them from a nearby one.</dd></div>
+            <div><dt>Queue</dt><dd>A waiting line for jobs. The sender adds a message and moves on. Workers take messages one by one.</dd></div>
+            <div><dt>Worker</dt><dd>A program that takes jobs from a queue and does them in the background.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It can answer reads and take over if the main one dies.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-07-image-hosting-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Upload an image and get a link back.</li>
+            <li>Open the link and see the image, at the size the page needs.</li>
+            <li>Look up an image's details and status.</li>
+          </ul>
+          <p class="out">Out of scope: deleting, albums, editing, comments, login.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-07-image-hosting-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Fast to view, anywhere.</strong> One slow image slows the whole page.</li>
+            <li><strong>Never lose an image.</strong> A link must keep working for years.</li>
+            <li><strong>Uploads stay light and safe.</strong> Big files must not clog our servers, and non-images are refused.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-07-image-hosting-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Image:</strong> its id, owner, type, status (pending or ready) and upload time.</li>
+            <li><strong>Image files:</strong> the original plus a thumbnail and a medium copy, named by image id.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-07-image-hosting-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/images</code></div>
+              <p>Ask to upload. 415 if the type is not JPEG, PNG, WebP or GIF. 413 if it is over 10 MB. The owner comes from the auth token. The client then PUTs the file straight to <dfn class="term" title="A service built to keep big files cheaply and safely. S3 is the best-known one.">blob storage</dfn> with the <dfn class="term" title="A web address with a temporary permission built in. Whoever holds it can upload one specific file until it expires.">pre-signed URL</dfn>.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "content_type": "image/jpeg",
+  "size_bytes": 2400000 }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "image_id": "k9Xp2Qw",
+  "upload_url": "https://files.example.com/originals/k9Xp2Qw?sig=…",
+  "expires_in": 900 }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/images/{image_id}</code></div>
+              <p>Details and links. 404 if unknown. Image bytes come from the CDN links, not from this API.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "status": "ready",
+  "thumb": "https://cdn.example.com/i/k9Xp2Qw/thumb",
+  "medium": "https://cdn.example.com/i/k9Xp2Qw/medium",
+  "original": "https://cdn.example.com/i/k9Xp2Qw/original" }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-07-image-hosting-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 1 million uploads a day (about 12 a second) at 2 MB each, and 100 views per upload (about 1,200 a second). That is 2 TB of new files a day, too much for a database. Files go to blob storage; the database keeps one small row per image. Servers keep no data and sit behind a load balancer.</p>
+            <h4>1. Upload an image</h4>
+            <p>The server checks the type and size, makes an id, saves a "pending" row and returns a pre-signed URL. The client sends the bytes straight to blob storage. The id is 7 random letters and digits (about 3.5 trillion combinations), so links are hard to guess. A repeat id is refused, and we retry.</p>
+            <h4>2. View an image</h4>
+            <p>A page asks for <code>/i/{id}/medium</code>. A <dfn class="term" title="Content delivery network: servers in many cities that keep copies of files, so each viewer gets them from a nearby one.">CDN</dfn> answers from a nearby copy, or fetches the file from blob storage the first time. We keep a thumbnail and a medium copy beside the original, since pages rarely need a huge photo.</p>
+            <h4>3. Look up details</h4>
+            <p>Read the row by id and return its status with the three links.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: images</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>image_id</td><td>text</td><td>primary key; every lookup is by id, so no other index</td></tr>
+                  <tr><td>owner_id</td><td>text</td><td>who uploaded it</td></tr>
+                  <tr><td>content_type, status</td><td>text, text</td><td>status is pending, ready or failed</td></tr>
+                  <tr><td>created_at</td><td>timestamp</td><td>upload time</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple image hosting. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 410" role="img" aria-labelledby="2026-12-07-image-hosting-d1-t 2026-12-07-image-hosting-d1-d">
+                <title id="2026-12-07-image-hosting-d1-t">Simple image hosting</title>
+                <desc id="2026-12-07-image-hosting-d1-d">The client asks the app server for an upload link, and the app server saves a row in the database. The client then sends and fetches image files directly from blob storage. Signs show what the database and blob storage hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="150" width="80" height="60"/><text class="d-text" x="50" y="186" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M50 150V115H200"/><path class="d-arrow" d="M194 109L202 115L194 121Z"/><path class="d-arrow" d="M44 142L50 150L56 142Z"/><text class="d-label" style="--i:1" x="125" y="103" text-anchor="middle">POST /images</text>
+<g class="d-node cmd" style="--i:2"><rect x="200" y="60" width="200" height="110"/><text class="d-text" x="300" y="90" text-anchor="middle">App server</text><text class="d-item" x="212" y="116">- make id, save row</text><text class="d-item" x="212" y="136">- hand out upload link</text><text class="d-item" x="212" y="156">- return image details</text></g>
+<path class="d-edge" style="--i:3" d="M400 115H560"/><path class="d-arrow" d="M554 109L562 115L554 121Z"/><path class="d-arrow" d="M406 109L398 115L406 121Z"/><text class="d-label" style="--i:3" x="480" y="103" text-anchor="middle">save row</text>
+<g class="d-node chest" style="--i:3"><rect x="560" y="85" width="190" height="60"/><text class="d-text" x="655" y="121" text-anchor="middle">Image DB</text></g>
+<path class="d-line" style="--i:3" d="M655 145V165"/>
+<g class="d-note" style="--i:3"><rect x="560" y="165" width="190" height="110"/><text class="d-note-t" x="572" y="185">images table</text><text class="d-mono" x="572" y="207">image_id  PK</text><text class="d-mono" x="572" y="225">owner_id, status</text><text class="d-mono" x="572" y="243">content_type</text><text class="d-mono" x="572" y="261">created_at</text></g>
+<path class="d-edge" style="--i:4" d="M50 210V335H200"/><path class="d-arrow" d="M194 329L202 335L194 341Z"/><path class="d-arrow" d="M44 218L50 210L56 218Z"/><text class="d-label" style="--i:4" x="125" y="323" text-anchor="middle">PUT / GET file</text>
+<g class="d-node chest" style="--i:4"><rect x="200" y="290" width="200" height="90"/><text class="d-text" x="300" y="318" text-anchor="middle">Blob storage</text><text class="d-item" x="212" y="344">- holds every file</text><text class="d-item" x="212" y="364">- keeps copies safe</text></g>
+<path class="d-line" style="--i:4" d="M400 335H440"/>
+<g class="d-note" style="--i:4"><rect x="440" y="290" width="190" height="92"/><text class="d-note-t" x="452" y="310">files, by image id</text><text class="d-mono" x="452" y="332">originals/{id}</text><text class="d-mono" x="452" y="350">i/{id}/thumb</text><text class="d-mono" x="452" y="368">i/{id}/medium</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M50 150V115H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M50 210V335H200"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = asking for an upload link, cyan = fetching an image file.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why not keep the images in the database?</strong> Files are big and never edited. Blob storage is cheaper and built to keep them safe.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-07-image-hosting-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we show images fast everywhere?</h4>
+            <p>A viewer in Chennai should not wait for a file stored in Virginia.</p>
+            <ol class="options">
+              <li><strong>Serve from our app servers.</strong> Simple, but every view uses our servers and network.</li>
+              <li><strong>Serve from blob storage.</strong> No servers to run, but far-away viewers wait.</li>
+              <li class="pick"><strong>Put the CDN in front.</strong><span class="pick-tag">Pick</span> Viewers get a nearby copy.</li>
+            </ol>
+            <p>An image never changes, since a new upload gets a new id, so copies can live long. The CDN maps a URL such as <code>/i/{id}/medium</code> to the file bytes, with a TTL of 1 year (an assumption). It checks its own copy first and asks blob storage only on a miss. Nothing clears it. If the CDN fails, links can point straight at blob storage: slower, still working.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we keep uploads light and safe?</h4>
+            <p>A 10 MB upload is heavy, and photo.jpg may not be a photo.</p>
+            <ol class="options">
+              <li><strong>Send the file through our server.</strong> Easy, but big files tie up the server.</li>
+              <li><strong>Direct upload, resize before replying.</strong> Light on us, but the user waits.</li>
+              <li class="pick"><strong>Direct upload, resize in the background.</strong><span class="pick-tag">Pick</span> Fast reply, no waiting.</li>
+            </ol>
+            <p>The pre-signed URL locks the size and type, so blob storage itself refuses bigger or wrong files. When a file lands, blob storage adds a "new file" message to a <dfn class="term" title="A waiting line for jobs. The sender adds a message and moves on. Workers take messages one by one.">queue</dfn>. A <dfn class="term" title="A program that takes jobs from a queue and does them in the background.">worker</dfn> takes it, checks the bytes really are an image, strips location data, makes the thumbnail and the medium copy, saves them and sets the row to ready. If a worker crashes, the message comes back and another worker repeats the job, which just rewrites the same files. After a few failures the row becomes failed. If the queue is down, images stay pending longer.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added a CDN, a queue and a worker. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> sends each request by path. Views far outnumber uploads, so the Image service reads details from a <dfn class="term" title="A live copy of a database on another machine. It can answer reads and take over if the main one dies.">replica</dfn> and scales on its own. If the primary dies, the replica takes over; uploads fail briefly with 503. Details that lag a second are fine.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-07-image-hosting-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final image hosting system. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 910" role="img" aria-labelledby="2026-12-07-image-hosting-d2-t 2026-12-07-image-hosting-d2-d">
+                <title id="2026-12-07-image-hosting-d2-t">Final image hosting system</title>
+                <desc id="2026-12-07-image-hosting-d2-d">The client talks to an API gateway. Upload requests go to the upload service, which saves a pending row in the database. The client then puts the file straight into blob storage, which adds a message to a queue. A resize worker takes the message, reads the original, saves two smaller copies and marks the row ready. Detail requests go to the image service, which reads the replica. Viewers fetch image files from a CDN, which asks blob storage on a miss. Signs show what each store holds.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="300" width="80" height="60"/><text class="d-text" x="50" y="336" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 330H110"/><path class="d-arrow" d="M104 324L112 330L104 336Z"/><path class="d-arrow" d="M96 324L88 330L96 336Z"/>
+<g class="d-node" style="--i:1"><rect x="110" y="40" width="90" height="340"/><text class="d-text" x="155" y="200" text-anchor="middle">API</text><text class="d-text" x="155" y="218" text-anchor="middle">gateway</text><text class="d-item" x="118" y="246">- one door</text><text class="d-item" x="118" y="266">- by path</text></g>
+<path class="d-edge" style="--i:2" d="M200 100H310"/><path class="d-arrow" d="M304 94L312 100L304 106Z"/><path class="d-arrow" d="M206 94L198 100L206 106Z"/><text class="d-label" style="--i:2" x="255" y="88" text-anchor="middle">POST /images</text>
+<g class="d-node cmd" style="--i:3"><rect x="310" y="40" width="180" height="150"/><text class="d-text" x="400" y="68" text-anchor="middle">Upload</text><text class="d-text" x="400" y="86" text-anchor="middle">service</text><text class="d-item" x="322" y="114">- make id, save row</text><text class="d-item" x="322" y="134">- sign the upload link</text><text class="d-item" x="322" y="154">- check size and type</text></g>
+<path class="d-edge" style="--i:4" d="M490 100H565V185H590"/><path class="d-arrow" d="M584 179L592 185L584 191Z"/><path class="d-arrow" d="M496 94L488 100L496 106Z"/><text class="d-label" style="--i:4" x="557" y="148" text-anchor="end">save row</text>
+<g class="d-note" style="--i:4"><rect x="580" y="50" width="170" height="92"/><text class="d-note-t" x="592" y="70">images table</text><text class="d-mono" x="592" y="92">image_id  PK</text><text class="d-mono" x="592" y="110">owner_id, type</text><text class="d-mono" x="592" y="128">status, created_at</text></g>
+<path class="d-line" style="--i:4" d="M670 142V170"/>
+<g class="d-node chest" style="--i:4"><rect x="590" y="170" width="160" height="66"/><text class="d-text" x="670" y="200" text-anchor="middle">Image DB</text><text class="d-sub" x="670" y="218" text-anchor="middle">primary + replica</text></g>
+<path class="d-edge" style="--i:5" d="M200 305H310"/><path class="d-arrow" d="M304 299L312 305L304 311Z"/><path class="d-arrow" d="M206 299L198 305L206 311Z"/><text class="d-label" style="--i:5" x="255" y="279" text-anchor="middle">GET /images/</text><text class="d-label" style="--i:5" x="255" y="293" text-anchor="middle">{id}</text>
+<g class="d-node cmd" style="--i:6"><rect x="310" y="240" width="180" height="140"/><text class="d-text" x="400" y="268" text-anchor="middle">Image</text><text class="d-text" x="400" y="286" text-anchor="middle">service</text><text class="d-item" x="322" y="314">- read row (replica)</text><text class="d-item" x="322" y="334">- 404 if unknown</text><text class="d-item" x="322" y="354">- add the CDN links</text></g>
+<path class="d-edge" style="--i:7" d="M490 305H535V215H590"/><path class="d-arrow" d="M584 209L592 215L584 221Z"/><path class="d-arrow" d="M496 299L488 305L496 311Z"/><text class="d-label" style="--i:7" x="545" y="262">read row</text>
+<g class="d-node furnace" style="--i:8"><rect x="590" y="300" width="160" height="170"/><text class="d-text" x="670" y="328" text-anchor="middle">Resize</text><text class="d-text" x="670" y="346" text-anchor="middle">worker</text><text class="d-item" x="602" y="374">- read the original</text><text class="d-item" x="602" y="394">- make thumb, medium</text><text class="d-item" x="602" y="414">- save both sizes</text><text class="d-item" x="602" y="434">- set status ready</text></g>
+<path class="d-edge" style="--i:9" d="M670 300V236"/><path class="d-arrow" d="M664 244L670 236L676 244Z"/><text class="d-label" style="--i:9" x="680" y="272">set ready</text>
+<g class="d-node furnace" style="--i:10"><rect x="590" y="540" width="160" height="70"/><text class="d-text" x="670" y="568" text-anchor="middle">Queue</text><text class="d-sub" x="670" y="588" text-anchor="middle">image events</text></g>
+<path class="d-edge" style="--i:10" d="M670 540V470"/><path class="d-arrow" d="M664 478L670 470L676 478Z"/><text class="d-label" style="--i:10" x="680" y="510">next job</text>
+<path class="d-line" style="--i:10" d="M670 610V630"/>
+<g class="d-note" style="--i:10"><rect x="580" y="630" width="170" height="80"/><text class="d-note-t" x="592" y="650">queue: new files</text><text class="d-mono" x="592" y="672">msg  image_id</text><text class="d-mono" x="592" y="690">from blob storage</text></g>
+<path class="d-edge" style="--i:11" d="M490 585H590"/><path class="d-arrow" d="M584 579L592 585L584 591Z"/><text class="d-label" style="--i:11" x="540" y="573" text-anchor="middle">new file</text>
+<path class="d-edge" style="--i:11" d="M590 430H545V535H490"/><path class="d-arrow" d="M584 424L592 430L584 436Z"/><path class="d-arrow" d="M496 529L488 535L496 541Z"/><text class="d-label" style="--i:11" x="537" y="462" text-anchor="end">read file,</text><text class="d-label" style="--i:11" x="537" y="478" text-anchor="end">save sizes</text>
+<g class="d-node chest" style="--i:12"><rect x="310" y="520" width="180" height="90"/><text class="d-text" x="400" y="548" text-anchor="middle">Blob storage</text><text class="d-item" x="322" y="574">- original + 2 sizes</text><text class="d-item" x="322" y="594">- copies kept safe</text></g>
+<path class="d-edge" style="--i:12" d="M70 360V470H400V520"/><path class="d-arrow" d="M394 514L400 522L406 514Z"/><path class="d-arrow" d="M64 366L70 358L76 366Z"/><text class="d-label" style="--i:12" x="235" y="458" text-anchor="middle">PUT file</text>
+<path class="d-line" style="--i:12" d="M290 565H310"/>
+<g class="d-note" style="--i:12"><rect x="105" y="520" width="185" height="96"/><text class="d-note-t" x="117" y="540">files, by image id</text><text class="d-mono" x="117" y="562">originals/{id}</text><text class="d-mono" x="117" y="580">i/{id}/thumb</text><text class="d-mono" x="117" y="598">i/{id}/medium</text></g>
+<path class="d-edge accent" style="--i:13" d="M30 360V730H310"/><path class="d-arrow accent" d="M304 724L312 730L304 736Z"/><path class="d-arrow accent" d="M24 366L30 358L36 366Z"/><text class="d-label" style="--i:13" x="170" y="718" text-anchor="middle">GET /i/{id}/{size}</text>
+<g class="d-node gem" style="--i:13"><rect x="310" y="680" width="180" height="100"/><text class="d-text" x="400" y="708" text-anchor="middle">CDN</text><text class="d-item" x="322" y="734">- keep copies by URL</text><text class="d-item" x="322" y="754">- on a miss, ask blob</text></g>
+<path class="d-edge accent" style="--i:14" d="M400 680V610"/><path class="d-arrow accent" d="M394 616L400 608L406 616Z"/><path class="d-arrow accent" d="M394 674L400 682L406 674Z"/><text class="d-label" style="--i:14" x="410" y="650">on miss</text>
+<path class="d-line" style="--i:14" d="M400 780V800"/>
+<g class="d-note" style="--i:14"><rect x="305" y="800" width="190" height="92"/><text class="d-note-t" x="317" y="820">cache: image files</text><text class="d-mono" x="317" y="842">key  /i/{id}/{size}</text><text class="d-mono" x="317" y="860">val  file bytes</text><text class="d-mono" x="317" y="878">TTL  1 year</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.02;0.28;1" calcMode="linear" path="M90 330H155V100H565V185H590"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.02;0.03;0.27;0.28;1"/></rect>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.3;0.54;1" calcMode="linear" path="M70 360V470H400V520"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.3;0.31;0.53;0.54;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.58;0.94;1" calcMode="linear" path="M30 360V730H400V610"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.58;0.59;0.93;0.94;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = uploading: save a pending row, then put the file straight into blob storage; the queue and worker finish the job. Cyan = viewing: the CDN first, blob storage on a miss.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Deleting: mark the row, remove the files, and clear the CDN copies.</li>
+              <li>More sizes, and WebP for smaller downloads.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-07-image-hosting-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>Why not resize when someone asks for a size?</dt><dd>Resizing on first request, with the CDN keeping it, is also valid.</dd></div>
+            <div><dt>What if someone uploads a huge or fake image?</dt><dd>The URL locks size and type, and the worker checks the real bytes. Anything else becomes failed.</dd></div>
+            <div><dt>Can people guess other links?</dt><dd>Random ids make it very unlikely. Anyone with the link can see it, by design.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Sending file bytes through the app servers, or storing them in the database.</li>
+            <li>Trusting the file name instead of checking the bytes.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Say early: database for facts, blob storage for files, CDN for serving.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>Traffic, the 10 MB limit, the 15-minute link and the 1-year TTL are assumptions.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html">AWS docs, pre-signed URLs</a>; <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching">MDN, HTTP caching</a>. This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-06-coupon-redemption" data-topic="Coupon redemption" data-domain="Counters &amp; limits" data-date="2026-12-06" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
