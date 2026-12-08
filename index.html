@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-08-sensor-data"><time datetime="2026-12-08">2026-12-08</time><span>Sensor data: queue the flood, store by device and time</span></a></li>
         <li><a href="#2026-12-07-image-hosting"><time datetime="2026-12-07">2026-12-07</time><span>Image hosting: direct upload, queued resizing, CDN delivery</span></a></li>
         <li><a href="#2026-12-06-coupon-redemption"><time datetime="2026-12-06">2026-12-06</time><span>Coupon redemption: one conditional update guards the limit</span></a></li>
         <li><a href="#2026-12-05-blog-search"><time datetime="2026-12-05">2026-12-05</time><span>Blog search: inverted index in shards, updated through a queue</span></a></li>
@@ -469,6 +470,264 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-08-sensor-data" data-topic="Sensor data ingestion" data-domain="Write-heavy logging" data-date="2026-12-08" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Write-heavy logging</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-08">8 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design a sensor data collector</h2>
+        <p class="lede">A smart thermostat reports the room temperature every few seconds. With 100,000 homes, the server sees a nonstop flood of tiny messages, and each owner still wants a quick chart of last night.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-08-sensor-data-sec-functional">Features</a>
+          <a href="#2026-12-08-sensor-data-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-08-sensor-data-sec-entities">Entities</a>
+          <a href="#2026-12-08-sensor-data-sec-api">API</a>
+          <a href="#2026-12-08-sensor-data-sec-hld">Design</a>
+          <a href="#2026-12-08-sensor-data-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-08-sensor-data-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">7 terms used below</span></summary>
+          <dl>
+            <div><dt>Load balancer</dt><dd>A machine that spreads incoming requests across several identical servers, so no single one is overloaded.</dd></div>
+            <div><dt>Queue</dt><dd>A waiting line for jobs. The sender adds a message and moves on. Workers take messages one by one.</dd></div>
+            <div><dt>Worker</dt><dd>A program that takes jobs from a queue and does them in the background.</dd></div>
+            <div><dt>Partition</dt><dd>One slice of a big table, here one day of readings. Each slice is stored separately, so a whole slice can be dropped at once.</dd></div>
+            <div><dt>Cache</dt><dd>A small, very fast store for answers we were asked recently. It saves a trip to the database.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It can answer reads and take over if the main one dies.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-08-sensor-data-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Devices send readings, such as temperature, to the server.</li>
+            <li>An owner sees a device's latest reading.</li>
+            <li>An owner sees a device's readings over a time range, such as the last day.</li>
+          </ul>
+          <p class="out">Out of scope: alerts, device setup, firmware updates, owner login.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-08-sensor-data-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Absorb a flood of writes.</strong> Thousands arrive every second, in bursts.</li>
+            <li><strong>Never lose a reading.</strong> Devices on bad Wi-Fi retry, so repeats must be harmless.</li>
+            <li><strong>Fast charts, affordable history.</strong> Queries stay quick as data piles up, and old data cannot cost money forever.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-08-sensor-data-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Device:</strong> its id, owner and name.</li>
+            <li><strong>Reading:</strong> device id, the time it was measured, and the value.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-08-sensor-data-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/readings</code></div>
+              <p>Send a batch. The device id comes from the device's token. 401 for a bad token, 413 for more than 100 readings. 202 Accepted means "received, saved very soon".</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "readings": [
+  { "ts": "2026-12-08T09:00:00Z", "temp_c": 21.4 },
+  { "ts": "2026-12-08T09:00:10Z", "temp_c": 21.5 } ] }</pre></div>
+                <div><span class="io-l">Response 202 Accepted</span><pre>{ "accepted": 2 }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/devices/{device_id}/latest</code></div>
+              <p>Newest reading. 404 if the device is unknown or belongs to someone else.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "ts": "2026-12-08T09:00:10Z",
+  "temp_c": 21.5 }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/devices/{device_id}/readings?from=…&amp;to=…&amp;cursor=…</code></div>
+              <p>One page of up to 500 readings in the range, oldest first, plus a cursor for the next page.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "items": [ { "ts": "…", "temp_c": 21.4 } ],
+  "next_cursor": "eyJ0cyI6…" }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-08-sensor-data-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 100,000 devices, one reading every 10 seconds, sent 6 at a time. That is about 1,700 calls and 10,000 rows a second. At about 100 bytes a row, that is 1 MB a second, or 86 GB a day. App servers keep no data and sit behind a <dfn class="term" title="A machine that spreads incoming requests across several identical servers, so no single one is overloaded.">load balancer</dfn>.</p>
+            <h4>1. Send readings</h4>
+            <p>The server checks the token and the values, then saves one row per reading. A device stamps each reading with its own clock, so a reading is already unique by device id and timestamp, and no extra id is needed. Device ids are random UUIDs.</p>
+            <h4>2. Latest reading</h4>
+            <p>Read the newest row for that device.</p>
+            <h4>3. Readings over a time range</h4>
+            <p>Read the rows between two times. Rows are stored in key order, so one device's rows sit side by side and the read is a single scan.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: readings</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>device_id, ts</td><td>uuid, timestamp</td><td>primary key, in this order; serves both queries and drops repeats</td></tr>
+                  <tr><td>temp_c</td><td>real</td><td>the measured value</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: devices</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>device_id</td><td>uuid</td><td>primary key</td></tr>
+                  <tr><td>owner_id, name</td><td>text, text</td><td>checks that an owner may see a device</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple sensor data collector. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 300" role="img" aria-labelledby="2026-12-08-sensor-data-d1-t 2026-12-08-sensor-data-d1-d">
+                <title id="2026-12-08-sensor-data-d1-t">Simple sensor data collector</title>
+                <desc id="2026-12-08-sensor-data-d1-d">Devices post readings to the app server, and owners ask it for the latest reading or a time range. The app server saves rows to and reads rows from one database. A sign shows the readings table.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="60" width="80" height="60"/><text class="d-text" x="50" y="96" text-anchor="middle">Device</text></g>
+<g class="d-node grass" style="--i:0"><rect x="10" y="160" width="80" height="60"/><text class="d-text" x="50" y="196" text-anchor="middle">Owner</text></g>
+<path class="d-edge" style="--i:1" d="M90 90H200"/><path class="d-arrow" d="M194 84L202 90L194 96Z"/><path class="d-arrow" d="M96 84L88 90L96 96Z"/><text class="d-label" style="--i:1" x="145" y="78" text-anchor="middle">POST /readings</text>
+<path class="d-edge" style="--i:2" d="M90 190H200"/><path class="d-arrow" d="M194 184L202 190L194 196Z"/><path class="d-arrow" d="M96 184L88 190L96 196Z"/><text class="d-label" style="--i:2" x="145" y="178" text-anchor="middle">GET /devices/…</text>
+<g class="d-node cmd" style="--i:3"><rect x="200" y="50" width="200" height="190"/><text class="d-text" x="300" y="80" text-anchor="middle">App server</text><text class="d-item" x="212" y="108">- check the device token</text><text class="d-item" x="212" y="128">- save a row per reading</text><text class="d-item" x="212" y="148">- find latest and ranges</text><text class="d-item" x="212" y="168">- reply 202, 200 or 404</text></g>
+<path class="d-edge" style="--i:4" d="M400 145H560"/><path class="d-arrow" d="M554 139L562 145L554 151Z"/><path class="d-arrow" d="M406 139L398 145L406 151Z"/><text class="d-label" style="--i:4" x="480" y="133" text-anchor="middle">save / read rows</text>
+<g class="d-node chest" style="--i:5"><rect x="560" y="115" width="190" height="60"/><text class="d-text" x="655" y="151" text-anchor="middle">Sensor DB</text></g>
+<path class="d-line" style="--i:5" d="M655 175V195"/>
+<g class="d-note" style="--i:5"><rect x="560" y="195" width="190" height="86"/><text class="d-note-t" x="572" y="215">readings table</text><text class="d-mono" x="572" y="237">PK  device_id, ts</text><text class="d-mono" x="572" y="255">temp_c</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 90H145V145H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M90 190H145V145H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = a device sends readings, cyan = an owner asks for them.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why key by device, then time?</strong> Every question is "one device, over time", so this key makes each answer one scan.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-08-sensor-data-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we survive 10,000 writes a second?</h4>
+            <p>One insert per reading, inside each request, hands every burst straight to the database.</p>
+            <ol class="options">
+              <li><strong>Insert as requests arrive.</strong> Simple, but a burst makes requests fail.</li>
+              <li><strong>Buy a bigger database.</strong> Costly, and still no cushion.</li>
+              <li class="pick"><strong>Queue first, insert in batches.</strong><span class="pick-tag">Pick</span> The line soaks up bursts, and batches are cheap per row.</li>
+            </ol>
+            <p>The Ingest service checks the batch, adds it to a <dfn class="term" title="A waiting line for jobs. The sender adds a message and moves on. Workers take messages one by one.">queue</dfn> and replies 202. A <dfn class="term" title="A program that takes jobs from a queue and does them in the background.">worker</dfn> takes a batch and inserts all its rows in one go. If a worker crashes, another repeats the job, and the repeated keys are skipped. If the queue is down, Ingest replies 503 and the device keeps its readings and retries later. A reading a few seconds late is fine.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do charts stay fast as data piles up?</h4>
+            <p>Keeping 30 days (an assumption) means about 26 billion rows and 2.6 TB.</p>
+            <ol class="options">
+              <li><strong>One big table, indexed by time.</strong> One device's range must pick through everyone's rows.</li>
+              <li><strong>Key by device, then time.</strong> One scan per range, but deleting old rows one by one is very slow.</li>
+              <li class="pick"><strong>That key, plus daily partitions.</strong><span class="pick-tag">Pick</span> Fast ranges, and old days vanish in one step.</li>
+            </ol>
+            <p>A <dfn class="term" title="One slice of a big table, here one day of readings. Each slice is stored separately, so a whole slice can be dropped at once.">partition</dfn> holds one day. A retention job runs daily and drops any partition older than 30 days. Latest readings are the hottest query, so the Query service keeps them in a <dfn class="term" title="A small, very fast store for answers we were asked recently. It saves a trip to the database.">cache</dfn>: device id to latest reading, with a TTL (time to live) of 30 seconds. It checks the cache first, and on a miss reads the newest row and stores it. Nothing clears it. If the cache dies, queries read the database: slower, still correct.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added a queue, writer workers, daily partitions with a retention job, and a cache. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> sends writes to Ingest and reads to Query. Writes vastly outnumber reads, so each side scales alone. Queries read a <dfn class="term" title="A live copy of a database on another machine. It can answer reads and take over if the main one dies.">replica</dfn> that takes over if the primary dies; workers retry meanwhile.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-08-sensor-data-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final sensor data collector. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 760" role="img" aria-labelledby="2026-12-08-sensor-data-d2-t 2026-12-08-sensor-data-d2-d">
+                <title id="2026-12-08-sensor-data-d2-t">Final sensor data collector</title>
+                <desc id="2026-12-08-sensor-data-d2-d">Devices and owners go through an API gateway. Posted readings go to the ingest service, which adds a batch to a queue. A writer worker takes each batch and inserts the rows into the sensor database. Owner requests go to the query service, which checks a cache first and otherwise reads rows from the database replica. A retention job drops old daily partitions. Signs show what the queue, database and cache hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="70" width="80" height="60"/><text class="d-text" x="50" y="106" text-anchor="middle">Device</text></g>
+<g class="d-node grass" style="--i:0"><rect x="10" y="320" width="80" height="60"/><text class="d-text" x="50" y="356" text-anchor="middle">Owner</text></g>
+<path class="d-edge" style="--i:1" d="M90 100H110"/><path class="d-arrow" d="M104 94L112 100L104 106Z"/><path class="d-arrow" d="M96 94L88 100L96 106Z"/>
+<path class="d-edge" style="--i:1" d="M90 350H110"/><path class="d-arrow" d="M104 344L112 350L104 356Z"/><path class="d-arrow" d="M96 344L88 350L96 356Z"/>
+<g class="d-node" style="--i:1"><rect x="110" y="40" width="90" height="430"/><text class="d-text" x="155" y="240" text-anchor="middle">API</text><text class="d-text" x="155" y="258" text-anchor="middle">gateway</text><text class="d-item" x="118" y="286">- one door</text><text class="d-item" x="118" y="306">- by path</text></g>
+<path class="d-edge" style="--i:2" d="M200 130H310"/><path class="d-arrow" d="M304 124L312 130L304 136Z"/><path class="d-arrow" d="M206 124L198 130L206 136Z"/><text class="d-label" style="--i:2" x="255" y="118" text-anchor="middle">POST /readings</text>
+<g class="d-node cmd" style="--i:3"><rect x="310" y="100" width="180" height="140"/><text class="d-text" x="400" y="128" text-anchor="middle">Ingest</text><text class="d-text" x="400" y="146" text-anchor="middle">service</text><text class="d-item" x="322" y="174">- check device token</text><text class="d-item" x="322" y="194">- check batch, max 100</text><text class="d-item" x="322" y="214">- queue it, reply 202</text></g>
+<path class="d-edge" style="--i:4" d="M490 175H590"/><path class="d-arrow" d="M584 169L592 175L584 181Z"/><text class="d-label" style="--i:4" x="540" y="163" text-anchor="middle">add batch</text>
+<g class="d-note" style="--i:5"><rect x="580" y="40" width="170" height="80"/><text class="d-note-t" x="592" y="60">queue: readings</text><text class="d-mono" x="592" y="82">msg  batch of rows</text><text class="d-mono" x="592" y="100">device, ts, value</text></g>
+<path class="d-line" style="--i:5" d="M670 120V140"/>
+<g class="d-node furnace" style="--i:5"><rect x="590" y="140" width="160" height="70"/><text class="d-text" x="670" y="168" text-anchor="middle">Queue</text><text class="d-sub" x="670" y="188" text-anchor="middle">reading batches</text></g>
+<path class="d-edge" style="--i:6" d="M670 210V290"/><path class="d-arrow" d="M664 282L670 290L676 282Z"/><text class="d-label" style="--i:6" x="680" y="255">next batch</text>
+<g class="d-node furnace" style="--i:7"><rect x="590" y="290" width="160" height="140"/><text class="d-text" x="670" y="318" text-anchor="middle">Writer</text><text class="d-text" x="670" y="336" text-anchor="middle">worker</text><text class="d-item" x="602" y="364">- take a batch</text><text class="d-item" x="602" y="384">- insert all at once</text><text class="d-item" x="602" y="404">- skip repeat keys</text></g>
+<path class="d-edge" style="--i:8" d="M670 430V490"/><path class="d-arrow" d="M664 482L670 490L676 482Z"/><text class="d-label" style="--i:8" x="680" y="465">save rows</text>
+<g class="d-node chest" style="--i:9"><rect x="590" y="490" width="160" height="76"/><text class="d-text" x="670" y="518" text-anchor="middle">Sensor DB</text><text class="d-sub" x="670" y="538" text-anchor="middle">primary + replica</text></g>
+<path class="d-line" style="--i:9" d="M670 566V586"/>
+<g class="d-note" style="--i:9"><rect x="580" y="586" width="170" height="100"/><text class="d-note-t" x="592" y="606">readings table</text><text class="d-mono" x="592" y="628">PK  device_id, ts</text><text class="d-mono" x="592" y="646">temp_c</text><text class="d-mono" x="592" y="664">one part per day</text></g>
+<path class="d-edge" style="--i:10" d="M200 350H310"/><path class="d-arrow" d="M304 344L312 350L304 356Z"/><path class="d-arrow" d="M206 344L198 350L206 356Z"/><text class="d-label" style="--i:10" x="255" y="338" text-anchor="middle">GET /devices/…</text>
+<g class="d-node cmd" style="--i:11"><rect x="310" y="300" width="180" height="150"/><text class="d-text" x="400" y="328" text-anchor="middle">Query</text><text class="d-text" x="400" y="346" text-anchor="middle">service</text><text class="d-item" x="322" y="374">- check cache first</text><text class="d-item" x="322" y="394">- else read the replica</text><text class="d-item" x="322" y="414">- 404 if not theirs</text><text class="d-item" x="322" y="434">- page by cursor</text></g>
+<path class="d-edge" style="--i:12" d="M490 395H540V505H590"/><path class="d-arrow" d="M584 499L592 505L584 511Z"/><path class="d-arrow" d="M496 389L488 395L496 401Z"/><text class="d-label" style="--i:12" x="534" y="470" text-anchor="end">read rows</text>
+<path class="d-edge" style="--i:13" d="M400 450V510"/><path class="d-arrow" d="M394 504L400 512L406 504Z"/><path class="d-arrow" d="M394 458L400 450L406 458Z"/><text class="d-label" style="--i:13" x="390" y="485" text-anchor="end">check first</text>
+<g class="d-node gem" style="--i:14"><rect x="310" y="510" width="180" height="90"/><text class="d-text" x="400" y="538" text-anchor="middle">Latest cache</text><text class="d-item" x="322" y="564">- newest per device</text><text class="d-item" x="322" y="584">- fill on a miss</text></g>
+<path class="d-line" style="--i:14" d="M310 555H290"/>
+<g class="d-note" style="--i:14"><rect x="105" y="520" width="185" height="96"/><text class="d-note-t" x="117" y="540">cache: latest</text><text class="d-mono" x="117" y="562">key  device:{id}</text><text class="d-mono" x="117" y="580">val  ts, temp_c</text><text class="d-mono" x="117" y="598">TTL  30 s</text></g>
+<g class="d-node furnace" style="--i:15"><rect x="310" y="630" width="160" height="110"/><text class="d-text" x="390" y="658" text-anchor="middle">Retention</text><text class="d-text" x="390" y="676" text-anchor="middle">job</text><text class="d-item" x="322" y="704">- once a day</text><text class="d-item" x="322" y="724">- drop days past 30</text></g>
+<path class="d-edge" style="--i:16" d="M470 685H550V550H590"/><path class="d-arrow" d="M584 544L592 550L584 556Z"/><text class="d-label" style="--i:16" x="475" y="673">drop old</text>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.02;0.5;1" calcMode="linear" path="M90 100H155V130H400V175H670V490"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.02;0.03;0.49;0.5;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.55;0.95;1" calcMode="linear" path="M90 350H400V395H540V505H590"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.55;0.56;0.94;0.95;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = a reading going in: the queue soaks up the flood and the worker saves it in batches. Cyan = an owner reading: cache first, replica on a miss.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Hourly averages for old data, so year-long charts do not scan billions of rows.</li>
+                            <li>A database built for time series, if one machine's storage runs out.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-08-sensor-data-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>What if a device's clock is wrong?</dt><dd>Reject times far in the future, and also save the server's receive time.</dd></div>
+            <div><dt>How do you show a year-long chart?</dt><dd>Pre-compute hourly or daily averages and chart those.</dd></div>
+            <div><dt>What if the same reading arrives twice?</dt><dd>The key (device id, time) makes the second insert a no-op.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Writing every reading to the database inside the request, with no queue or batching.</li>
+            <li>Using an auto-number primary key, so a device's readings are scattered.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Name the access pattern first: "always one device, over time". The key and partitions follow from it.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>Device count, rates, the 30-day window and the 30-second TTL are assumptions. A purpose-built time-series database is an equally valid store.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://www.postgresql.org/docs/current/ddl-partitioning.html">PostgreSQL docs, table partitioning</a>; Alex Xu, <em>System Design Interview, Volume 2</em> (metrics monitoring); Martin Kleppmann, <em>Designing Data-Intensive Applications</em>. This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-07-image-hosting" data-topic="Image hosting" data-domain="Media &amp; files" data-date="2026-12-07" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
