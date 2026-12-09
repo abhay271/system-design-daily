@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-09-online-auction"><time datetime="2026-12-09">2026-12-09</time><span>Online auction: one conditional update picks the winner, pub/sub pushes the price</span></a></li>
         <li><a href="#2026-12-08-sensor-data"><time datetime="2026-12-08">2026-12-08</time><span>Sensor data: queue the flood, store by device and time</span></a></li>
         <li><a href="#2026-12-07-image-hosting"><time datetime="2026-12-07">2026-12-07</time><span>Image hosting: direct upload, queued resizing, CDN delivery</span></a></li>
         <li><a href="#2026-12-06-coupon-redemption"><time datetime="2026-12-06">2026-12-06</time><span>Coupon redemption: one conditional update guards the limit</span></a></li>
@@ -470,6 +471,261 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-09-online-auction" data-topic="Online auction" data-domain="Real-time messaging" data-date="2026-12-09" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Real-time messaging</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-09">9 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design an online auction</h2>
+        <p class="lede">A seller lists a watch. Hundreds bid on it, and in the last minute everyone clicks at once. Exactly one bid must win, and watchers must see the new price right away.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-09-online-auction-sec-functional">Features</a>
+          <a href="#2026-12-09-online-auction-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-09-online-auction-sec-entities">Entities</a>
+          <a href="#2026-12-09-online-auction-sec-api">API</a>
+          <a href="#2026-12-09-online-auction-sec-hld">Design</a>
+          <a href="#2026-12-09-online-auction-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-09-online-auction-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">6 terms used below</span></summary>
+          <dl>
+            <div><dt>Load balancer</dt><dd>A machine that spreads incoming requests across several identical servers, so no single one is overloaded.</dd></div>
+            <div><dt>Conditional update</dt><dd>A database write that says "change this row only if this condition is still true". The check and the write happen as one step.</dd></div>
+            <div><dt>WebSocket</dt><dd>A connection that stays open after the first request. Either side can send a message at any time, so the server can push news without being asked.</dd></div>
+            <div><dt>Pub/sub</dt><dd>A message board with named topics. Anyone can publish to a topic, and everyone subscribed to it gets a copy.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It can answer reads and take over if the main one dies.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-09-online-auction-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>A seller creates an auction with a start price and an end time.</li>
+            <li>A bidder places a bid that beats the highest bid so far.</li>
+            <li>Everyone watching an auction sees new bids live.</li>
+          </ul>
+          <p class="out">Out of scope: payment, search, notifications, seller reviews.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-09-online-auction-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>One correct winner.</strong> Two bids at the same moment must never both succeed, and a bid after the end must fail.</li>
+            <li><strong>Live updates.</strong> A new price should reach watchers within about a second, or they bid on a price that is gone.</li>
+            <li><strong>Stays up at the rush.</strong> Traffic piles onto one hot auction at its end.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-09-online-auction-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Auction:</strong> seller, title, start price, end time, and the current highest bid.</li>
+            <li><strong>Bid:</strong> which auction, who bid, how much, and when.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-09-online-auction-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/auctions</code></div>
+              <p>Create an auction. The seller comes from the auth token. Money is whole cents, never decimals.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "title": "Old watch",
+  "start_cents": 5000,
+  "ends_at": "2026-12-10T18:00:00Z" }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "auction_id": "a1b2c3" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/auctions/{auction_id}/bids</code></div>
+              <p>Place a bid. 409 Conflict if it does not beat the highest bid, 410 Gone if the auction has ended, 404 if it does not exist.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "amount_cents": 6000 }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "bid_id": 981, "top_cents": 6000 }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/auctions/{auction_id}/live</code></div>
+              <p>Opens a WebSocket. The server first sends the current price, then one message per new bid.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 101 Switching Protocols, then messages</span><pre>{ "top_cents": 6000,
+  "bidder": "u42" }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-09-online-auction-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 100,000 live auctions and, for the hottest one, 50 bids a second in its last minute. One database row handles 50 updates a second easily, so no sharding yet. App servers keep no data and sit behind a <dfn class="term" title="A machine that spreads incoming requests across several identical servers, so no single one is overloaded.">load balancer</dfn>.</p>
+            <h4>1. Create an auction</h4>
+            <p>Save a row. The server makes the auction id, a random UUID.</p>
+            <h4>2. Place a bid</h4>
+            <p>Accept the bid only if it beats the highest bid and the end time has not passed. The highest bid lives on the auction row, so the check is one cheap lookup. Accepted bids are also added to a history table. Bid ids come from a database counter, so they stay in order. The server's clock decides the end.</p>
+            <h4>3. Watch live</h4>
+            <p>Simplest version: the page asks for the price every second. Dive 2 does better.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: auctions</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>auction_id</td><td>uuid</td><td>primary key</td></tr>
+                  <tr><td>seller_id, title</td><td>text, text</td><td>who listed it</td></tr>
+                  <tr><td>highest_cents, highest_user</td><td>int, text</td><td>the price to beat</td></tr>
+                  <tr><td>ends_at, status</td><td>timestamp, text</td><td>open or ended</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: bids</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>auction_id, bid_id</td><td>uuid, bigint</td><td>primary key; one auction's bids sit together</td></tr>
+                  <tr><td>user_id, amount_cents</td><td>text, int</td><td>who bid and how much</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple online auction. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 300" role="img" aria-labelledby="2026-12-09-online-auction-d1-t 2026-12-09-online-auction-d1-d">
+                <title id="2026-12-09-online-auction-d1-t">Simple online auction</title>
+                <desc id="2026-12-09-online-auction-d1-d">A seller creates auctions and a bidder places bids and asks for the price. Both talk to one app server, which reads and writes one database. A sign shows the auctions table.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="60" width="80" height="60"/><text class="d-text" x="50" y="96" text-anchor="middle">Seller</text></g>
+<g class="d-node grass" style="--i:0"><rect x="10" y="160" width="80" height="60"/><text class="d-text" x="50" y="196" text-anchor="middle">Bidder</text></g>
+<path class="d-edge" style="--i:1" d="M90 90H200"/><path class="d-arrow" d="M194 84L202 90L194 96Z"/><text class="d-label" style="--i:1" x="145" y="78" text-anchor="middle">POST /auctions</text>
+<path class="d-edge" style="--i:2" d="M90 190H200"/><path class="d-arrow" d="M194 184L202 190L194 196Z"/><path class="d-arrow" d="M96 184L88 190L96 196Z"/><text class="d-label" style="--i:2" x="145" y="178" text-anchor="middle">bids, price</text>
+<g class="d-node cmd" style="--i:3"><rect x="200" y="50" width="200" height="190"/><text class="d-text" x="300" y="80" text-anchor="middle">App server</text><text class="d-item" x="212" y="108">- check the user token</text><text class="d-item" x="212" y="128">- create the auction row</text><text class="d-item" x="212" y="148">- accept a bid if higher</text><text class="d-item" x="212" y="168">- show the current price</text></g>
+<path class="d-edge" style="--i:4" d="M400 145H560"/><path class="d-arrow" d="M554 139L562 145L554 151Z"/><path class="d-arrow" d="M406 139L398 145L406 151Z"/><text class="d-label" style="--i:4" x="480" y="133" text-anchor="middle">save / read rows</text>
+<g class="d-node chest" style="--i:5"><rect x="560" y="115" width="190" height="60"/><text class="d-text" x="655" y="151" text-anchor="middle">Auction DB</text></g>
+<path class="d-line" style="--i:5" d="M655 175V195"/>
+<g class="d-note" style="--i:5"><rect x="560" y="195" width="190" height="86"/><text class="d-note-t" x="572" y="215">auctions table</text><text class="d-mono" x="572" y="237">PK  auction_id</text><text class="d-mono" x="572" y="255">highest_cents, ends_at</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 190H145V145H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M560 145H145V190H90"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = a bid goes in, cyan = the price comes back when the page asks.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why keep the highest bid on the auction row?</strong> Otherwise that check means scanning every bid.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-09-online-auction-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we make sure only one bid wins?</h4>
+            <p>Two people bid at the same moment. Both servers read "$50", both see their bid beats it, and both write.</p>
+            <ol class="options">
+              <li><strong>Read, compare in code, then write.</strong> Simple, but both bids pass the check, so the lower one can win.</li>
+              <li><strong>Lock the row while checking.</strong> Correct, but bidders queue up, and a crashed server can hold the lock.</li>
+              <li class="pick"><strong>One <dfn class="term" title="A database write that says 'change this row only if this condition is still true'. The check and the write happen as one step.">conditional update</dfn>.</strong><span class="pick-tag">Pick</span> The database checks and writes in one step, with no lock held by our code.</li>
+            </ol>
+            <p>The Bid service sets the new highest bid only where the new amount is higher and the end time is still ahead, and adds the history row in the same transaction. One row changed means 201. Zero rows means 409 or 410; a quick read tells which. Simultaneous bids run one after the other, so the second fails. Equal bids fail too. Stale data is never fine here, so bids always go to the primary.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do watchers see a new bid within a second?</h4>
+            <p>A hot auction may have 10,000 watchers, and each needs every new price.</p>
+            <ol class="options">
+              <li><strong>Poll every second.</strong> Easy, but 10,000 requests a second, mostly "nothing new".</li>
+              <li><strong>Push over a <dfn class="term" title="A connection that stays open after the first request. Either side can send a message at any time, so the server can push news without being asked.">WebSocket</dfn> from the Bid service.</strong> Instant, but a bid may land on a different server than the one holding a watcher's connection.</li>
+              <li class="pick"><strong>WebSockets on a Live service, fed by <dfn class="term" title="A message board with named topics. Anyone can publish to a topic, and everyone subscribed to it gets a copy.">pub/sub</dfn>.</strong><span class="pick-tag">Pick</span> Any server can announce, and every Live server hears it.</li>
+            </ol>
+            <p>A watcher connects, and the Live service sends the current price from a <dfn class="term" title="A live copy of a database on another machine. It can answer reads and take over if the main one dies.">replica</dfn>, then subscribes to that auction's topic. After the database accepts a bid, the Bid service publishes it to the topic, and each Live server pushes it down its open sockets. A price one second old on screen is fine, because the database still decides every bid. If pub/sub goes down, bidding still works.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added a conditional update, a Live service and pub/sub. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> sends each path to its service. Bids need the exact primary. Thousands of open sockets only need reads, so Live scales alone. If the primary fails, the replica takes over.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-09-online-auction-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final online auction. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 740" role="img" aria-labelledby="2026-12-09-online-auction-d2-t 2026-12-09-online-auction-d2-d">
+                <title id="2026-12-09-online-auction-d2-t">Final online auction</title>
+                <desc id="2026-12-09-online-auction-d2-d">A seller and a bidder go through an API gateway. Creating an auction goes to the auction service, which saves a row in the auction database. A bid goes to the bid service, which does a conditional update in the database and then publishes the new bid to pub/sub. The live service holds the watchers' WebSockets, reads the current price from the database replica when a watcher connects, and receives new bids from pub/sub to push out. Signs show what the database and pub/sub hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="70" width="80" height="60"/><text class="d-text" x="50" y="106" text-anchor="middle">Seller</text></g>
+<g class="d-node grass" style="--i:0"><rect x="10" y="265" width="80" height="60"/><text class="d-text" x="50" y="301" text-anchor="middle">Bidder</text></g>
+<path class="d-edge" style="--i:1" d="M90 100H105"/><path class="d-arrow" d="M99 94L107 100L99 106Z"/><path class="d-arrow" d="M96 94L88 100L96 106Z"/>
+<path class="d-edge" style="--i:1" d="M90 295H105"/><path class="d-arrow" d="M99 289L107 295L99 301Z"/><path class="d-arrow" d="M96 289L88 295L96 301Z"/>
+<g class="d-node" style="--i:1"><rect x="105" y="40" width="90" height="660"/><text class="d-text" x="150" y="340" text-anchor="middle">API</text><text class="d-text" x="150" y="358" text-anchor="middle">gateway</text><text class="d-item" x="113" y="386">- one door</text><text class="d-item" x="113" y="406">- by path</text></g>
+<path class="d-edge" style="--i:2" d="M195 110H310"/><path class="d-arrow" d="M304 104L312 110L304 116Z"/><path class="d-arrow" d="M201 104L193 110L201 116Z"/><text class="d-label" style="--i:2" x="252" y="98" text-anchor="middle">POST /auctions</text>
+<g class="d-node cmd" style="--i:3"><rect x="310" y="40" width="180" height="140"/><text class="d-text" x="400" y="68" text-anchor="middle">Auction</text><text class="d-text" x="400" y="86" text-anchor="middle">service</text><text class="d-item" x="322" y="114">- check the seller token</text><text class="d-item" x="322" y="134">- make an auction id</text><text class="d-item" x="322" y="154">- save row, reply 201</text></g>
+<path class="d-edge" style="--i:4" d="M490 150H560V235H600"/><path class="d-arrow" d="M594 229L602 235L594 241Z"/><text class="d-label" style="--i:4" x="520" y="138" text-anchor="middle">save row</text>
+<path class="d-edge" style="--i:5" d="M195 295H310"/><path class="d-arrow" d="M304 289L312 295L304 301Z"/><path class="d-arrow" d="M201 289L193 295L201 301Z"/><text class="d-label" style="--i:5" x="252" y="283" text-anchor="middle">POST …/bids</text>
+<g class="d-node cmd" style="--i:6"><rect x="310" y="220" width="180" height="150"/><text class="d-text" x="400" y="248" text-anchor="middle">Bid</text><text class="d-text" x="400" y="266" text-anchor="middle">service</text><text class="d-item" x="322" y="294">- price must beat top</text><text class="d-item" x="322" y="314">- one conditional update</text><text class="d-item" x="322" y="334">- 409 low, 410 ended</text><text class="d-item" x="322" y="354">- then tell watchers</text></g>
+<path class="d-edge" style="--i:7" d="M490 270H600"/><path class="d-arrow" d="M594 264L602 270L594 276Z"/><path class="d-arrow" d="M496 264L488 270L496 276Z"/><text class="d-label" style="--i:7" x="540" y="258" text-anchor="middle">if higher</text>
+<g class="d-note" style="--i:8"><rect x="580" y="40" width="170" height="154"/><text class="d-note-t" x="592" y="60">auctions table</text><text class="d-mono" x="592" y="82">PK auction_id</text><text class="d-mono" x="592" y="100">highest_bid, user</text><text class="d-mono" x="592" y="118">ends_at, status</text><text class="d-note-t" x="592" y="142">bids table</text><text class="d-mono" x="592" y="164">PK auction_id, bid_id</text><text class="d-mono" x="592" y="182">user_id, amount</text></g>
+<path class="d-line" style="--i:8" d="M675 194V214"/>
+<g class="d-node chest" style="--i:8"><rect x="600" y="214" width="150" height="76"/><text class="d-text" x="675" y="242" text-anchor="middle">Auction DB</text><text class="d-sub" x="675" y="262" text-anchor="middle">primary + replica</text></g>
+<path class="d-edge" style="--i:9" d="M400 370V430"/><path class="d-arrow" d="M394 424L400 432L406 424Z"/><text class="d-label" style="--i:9" x="390" y="405" text-anchor="end">new bid</text>
+<g class="d-node furnace" style="--i:10"><rect x="310" y="430" width="180" height="70"/><text class="d-text" x="400" y="458" text-anchor="middle">Pub/sub</text><text class="d-sub" x="400" y="478" text-anchor="middle">topic per auction</text></g>
+<path class="d-line" style="--i:10" d="M490 465H520"/>
+<g class="d-note" style="--i:10"><rect x="520" y="425" width="190" height="80"/><text class="d-note-t" x="532" y="445">pub/sub topic</text><text class="d-mono" x="532" y="467">auction:{id}</text><text class="d-mono" x="532" y="485">msg  new top bid</text></g>
+<path class="d-edge" style="--i:11" d="M400 500V560"/><path class="d-arrow" d="M394 554L400 562L406 554Z"/><text class="d-label" style="--i:11" x="410" y="535">new bids</text>
+<path class="d-edge" style="--i:12" d="M195 630H310"/><path class="d-arrow" d="M304 624L312 630L304 636Z"/><path class="d-arrow" d="M201 624L193 630L201 636Z"/><text class="d-label" style="--i:12" x="252" y="618" text-anchor="middle">GET …/live</text>
+<g class="d-node cmd" style="--i:13"><rect x="310" y="560" width="180" height="140"/><text class="d-text" x="400" y="588" text-anchor="middle">Live</text><text class="d-text" x="400" y="606" text-anchor="middle">service</text><text class="d-item" x="322" y="634">- one WebSocket a tab</text><text class="d-item" x="322" y="654">- send current price first</text><text class="d-item" x="322" y="674">- push each new bid</text></g>
+<path class="d-edge" style="--i:14" d="M490 640H735V290"/><path class="d-arrow" d="M729 298L735 290L741 298Z"/><path class="d-arrow" d="M496 634L488 640L496 646Z"/><text class="d-label" style="--i:14" x="610" y="628" text-anchor="middle">on connect</text>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.02;0.5;1" calcMode="linear" path="M90 295H400V270H600"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.02;0.03;0.49;0.5;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.55;0.95;1" calcMode="linear" path="M400 370V630H150V295H90"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.55;0.56;0.94;0.95;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = a bid, checked and saved by one conditional update. Cyan = the accepted bid announced through pub/sub and pushed to a watcher.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Email the winner through a queue and workers.</li>
+              <li>Extend the end by a minute when a bid lands in the last 30 seconds, to stop last-second sniping.</li>
+              <li>Shard auctions by auction id if one database fills up.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-09-online-auction-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>What if a bid arrives exactly at the end time?</dt><dd>The server's clock decides inside the update.</dd></div>
+            <div><dt>What if someone double-clicks Bid?</dt><dd>The second bid is not higher than the first, so it gets 409.</dd></div>
+            <div><dt>What if a Live server crashes?</dt><dd>Watchers reconnect and get the current price.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Reading the price, comparing in app code, then writing. Two bidders race.</li>
+            <li>Trusting the client's clock, or sending bids through a cache or replica.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Say it in one line: the database decides the winner, and everything else only tells people.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>Traffic numbers are assumptions. A row lock is also a valid way to order bids.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a> and its online auction breakdown; <a href="https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API">MDN, WebSockets API</a>; <a href="https://redis.io/docs/latest/develop/interact/pubsub/">Redis docs, pub/sub</a>; Martin Kleppmann, <em>Designing Data-Intensive Applications</em> (transactions). This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-08-sensor-data" data-topic="Sensor data ingestion" data-domain="Write-heavy logging" data-date="2026-12-08" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
