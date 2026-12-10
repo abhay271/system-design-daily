@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-10-weather-service"><time datetime="2026-12-10">2026-12-10</time><span>Weather service: refresh on a timer, cache the reads</span></a></li>
         <li><a href="#2026-12-09-online-auction"><time datetime="2026-12-09">2026-12-09</time><span>Online auction: one conditional update picks the winner, pub/sub pushes the price</span></a></li>
         <li><a href="#2026-12-08-sensor-data"><time datetime="2026-12-08">2026-12-08</time><span>Sensor data: queue the flood, store by device and time</span></a></li>
         <li><a href="#2026-12-07-image-hosting"><time datetime="2026-12-07">2026-12-07</time><span>Image hosting: direct upload, queued resizing, CDN delivery</span></a></li>
@@ -471,6 +472,251 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-10-weather-service" data-topic="Weather service" data-domain="Read-heavy lookup" data-date="2026-12-10" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Read-heavy lookup</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-10">10 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design a weather service</h2>
+        <p class="lede">Millions open a weather app each morning, and most ask about the same few big cities. The forecast changes slowly, so the design is about answering the same question cheaply, again and again.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-10-weather-service-sec-functional">Features</a>
+          <a href="#2026-12-10-weather-service-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-10-weather-service-sec-entities">Entities</a>
+          <a href="#2026-12-10-weather-service-sec-api">API</a>
+          <a href="#2026-12-10-weather-service-sec-hld">Design</a>
+          <a href="#2026-12-10-weather-service-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-10-weather-service-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">5 terms used below</span></summary>
+          <dl>
+            <div><dt>Load balancer</dt><dd>A machine that spreads incoming requests across several identical servers, so no single one is overloaded.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It can answer reads and take over if the main one dies.</dd></div>
+            <div><dt>Cache</dt><dd>A fast memory store that keeps answers we already worked out. The service checks it first and only goes to the database when the answer is missing.</dd></div>
+            <div><dt>TTL</dt><dd>"Time to live": how long a cached answer is kept before it expires and is thrown away.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-10-weather-service-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Search for a city by name.</li>
+            <li>See the current weather and a 5-day forecast for a place.</li>
+          </ul>
+          <p class="out">Out of scope: accounts, saved places, maps and radar, weather alerts, and making the forecast itself (we buy it from a provider).</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-10-weather-service-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Fast reads.</strong> The page should load in well under a second, even when everyone checks the same city.</li>
+            <li><strong>Fresh enough.</strong> A forecast under an hour old is fine, but it must say how old it is.</li>
+            <li><strong>Survives the provider.</strong> The provider limits calls and can go down. Our users should not notice.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-10-weather-service-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Place:</strong> id, name, country, latitude and longitude.</li>
+            <li><strong>Forecast:</strong> the current weather and 5 days, plus when it was fetched.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-10-weather-service-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/places?q=del&amp;limit=10&amp;cursor=…</code></div>
+              <p>Find places whose name starts with the text. 400 if <code>q</code> is under 2 letters, 429 Too Many Requests if one client searches too fast.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "places": [
+    { "place_id": 4821,
+      "name": "Delhi", "country": "IN" } ],
+  "next_cursor": "Delhi|4821" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/places/{place_id}/weather</code></div>
+              <p>The forecast for one place. 404 Not Found if the id is unknown. Responses carry <code>updated_at</code> so the app can show "updated 20 min ago".</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "updated_at": "2026-12-10T06:30:00Z",
+  "now": { "temp_c": 18, "sky": "clear" },
+  "days": [ { "date": "2026-12-10",
+              "high_c": 24, "low_c": 11 } ] }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-10-weather-service-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 10 million people open the app 5 times a day: 50 million reads, about 600 a second, and maybe 2,000 at the morning peak. We serve 100,000 places, and one forecast is about 5 KB, so all forecasts fit in 500 MB. App servers keep no data and sit behind a <dfn class="term" title="A machine that spreads incoming requests across several identical servers, so no single one is overloaded.">load balancer</dfn>. Reads go to a <dfn class="term" title="A live copy of a database on another machine. It can answer reads and take over if the main one dies.">replica</dfn>; only the refresh job writes.</p>
+            <h4>1. Search for a city</h4>
+            <p>Keep a places table with a lowercase name column and an index on it. A prefix search ("del") walks the index and returns one page plus a cursor. Place ids come from a database counter.</p>
+            <h4>2. See the forecast</h4>
+            <p>Users never talk to the provider. A background job fetches each place's forecast and saves one row per place. A read is then one lookup by place id. Dive 2 covers the job.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: places</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>place_id</td><td>bigint</td><td>primary key</td></tr>
+                  <tr><td>name, name_lower, country</td><td>text</td><td>index on name_lower serves the search</td></tr>
+                  <tr><td>lat, lon</td><td>float</td><td>sent to the provider</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: forecasts</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>place_id</td><td>bigint</td><td>primary key; one row per place, overwritten each refresh</td></tr>
+                  <tr><td>data, updated_at</td><td>json, timestamp</td><td>the forecast and its age</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple weather service. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 400" role="img" aria-labelledby="2026-12-10-weather-service-d1-t 2026-12-10-weather-service-d1-d">
+                <title id="2026-12-10-weather-service-d1-t">Simple weather service</title>
+                <desc id="2026-12-10-weather-service-d1-d">A user asks an app server, which reads rows from one database. A separate refresh job fetches forecasts from the weather provider and saves them to the same database. A sign shows the tables.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="110" width="80" height="60"/><text class="d-text" x="50" y="146" text-anchor="middle">User</text></g>
+<path class="d-edge" style="--i:1" d="M90 140H200"/><path class="d-arrow" d="M194 134L202 140L194 146Z"/><path class="d-arrow" d="M96 134L88 140L96 146Z"/><text class="d-label" style="--i:1" x="145" y="128" text-anchor="middle">GET calls</text>
+<g class="d-node cmd" style="--i:2"><rect x="200" y="50" width="200" height="170"/><text class="d-text" x="300" y="80" text-anchor="middle">App server</text><text class="d-item" x="212" y="108">- search places by name</text><text class="d-item" x="212" y="128">- look up one forecast</text><text class="d-item" x="212" y="148">- reply with updated_at</text></g>
+<path class="d-edge" style="--i:3" d="M400 140H560"/><path class="d-arrow" d="M554 134L562 140L554 146Z"/><path class="d-arrow" d="M406 134L398 140L406 146Z"/><text class="d-label" style="--i:3" x="480" y="128" text-anchor="middle">read rows</text>
+<g class="d-node chest" style="--i:4"><rect x="560" y="110" width="190" height="60"/><text class="d-text" x="655" y="146" text-anchor="middle">Weather DB</text></g>
+<path class="d-line" style="--i:4" d="M655 170V190"/>
+<g class="d-note" style="--i:4"><rect x="560" y="190" width="190" height="94"/><text class="d-note-t" x="572" y="210">places, forecasts</text><text class="d-mono" x="572" y="232">PK place_id</text><text class="d-mono" x="572" y="250">name_lower  (index)</text><text class="d-mono" x="572" y="268">data, updated_at</text></g>
+<g class="d-node furnace" style="--i:5"><rect x="200" y="260" width="200" height="124"/><text class="d-text" x="300" y="290" text-anchor="middle">Refresh job</text><text class="d-item" x="212" y="318">- every 30 minutes</text><text class="d-item" x="212" y="338">- fetch each forecast</text><text class="d-item" x="212" y="358">- save the rows</text></g>
+<path class="d-edge" style="--i:6" d="M400 330H520V155H560"/><path class="d-arrow" d="M554 149L562 155L554 161Z"/><text class="d-label" style="--i:6" x="410" y="318">save rows</text>
+<g class="d-node" style="--i:7"><rect x="10" y="280" width="140" height="84"/><text class="d-text" x="80" y="306" text-anchor="middle">Provider</text><text class="d-item" x="20" y="332">- raw forecasts</text><text class="d-item" x="20" y="352">- limits calls</text></g>
+<path class="d-edge" style="--i:8" d="M150 322H200"/><path class="d-arrow" d="M194 316L202 322L194 328Z"/><path class="d-arrow" d="M156 316L148 322L156 328Z"/><text class="d-label" style="--i:8" x="175" y="310" text-anchor="middle">fetch</text>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 140H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M150 322H200V330H520V155H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Cyan = a user's read, gold = the refresh job saving a new forecast.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why not call the provider when a user asks?</strong> It is slow, costs money per call, has limits, and 2,000 reads a second would all depend on it.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-10-weather-service-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we keep reads fast?</h4>
+            <p>Most of the 2,000 reads a second ask about the same big cities, and the answer rarely changes.</p>
+            <ol class="options">
+              <li><strong>Read the database every time.</strong> Correct, but the same row is fetched constantly.</li>
+              <li><strong>A bigger database.</strong> Works for a while, but repeats work.</li>
+              <li class="pick"><strong>A <dfn class="term" title="A fast memory store that keeps answers we already worked out. The service checks it first and only goes to the database when the answer is missing.">cache</dfn> in front.</strong><span class="pick-tag">Pick</span> Most reads never reach the database.</li>
+            </ol>
+            <p>The Weather service checks the cache first (key <code>weather:{place_id}</code>, value the forecast JSON). On a miss it reads the replica and stores the result with a <dfn class="term" title="'Time to live': how long a cached answer is kept before it expires and is thrown away.">TTL</dfn> of 10 minutes. In the worst case every place misses once per 10 minutes, about 100,000 / 600 ≈ 170 replica reads a second, which is easy. If the cache goes down, reads fall back to the replica: slower, still correct. A forecast up to about 40 minutes old is fine here.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we stay fresh without flooding the provider?</h4>
+            <p>The provider charges per call, limits how fast we call, and can be down.</p>
+            <ol class="options">
+              <li><strong>Fetch when a user asks.</strong> Always fresh, but users wait, and an outage breaks every page.</li>
+              <li><strong>Fetch on a cache miss.</strong> Fewer calls, but a popular place can trigger many calls at once.</li>
+              <li class="pick"><strong>A refresh job on a timer.</strong><span class="pick-tag">Pick</span> Calls are steady and predictable, and users never wait.</li>
+            </ol>
+            <p>Every 30 minutes the job walks the places table and fetches each forecast. 100,000 places in 1,800 seconds is about 56 calls a second, and it paces itself under the provider's limit. It overwrites one row per place and sets <code>updated_at</code>. If a call fails, the old row stays and the next round retries, so users see older data, not an error.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added a cache and a refresh job. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> routes each path. Search and forecast reads are split because their load differs, so each scales alone. Only the refresh job writes, to the primary. If the primary fails, the replica takes over.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-10-weather-service-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final weather service. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 760" role="img" aria-labelledby="2026-12-10-weather-service-d2-t 2026-12-10-weather-service-d2-d">
+                <title id="2026-12-10-weather-service-d2-t">Final weather service</title>
+                <desc id="2026-12-10-weather-service-d2-d">A user goes through an API gateway. Search requests go to the place service, which reads the database replica. Forecast requests go to the weather service, which checks the cache first and on a miss reads the replica and fills the cache. A refresh job lists places, fetches forecasts from the weather provider and saves them to the database. Signs show what the cache and the database hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="175" width="80" height="60"/><text class="d-text" x="50" y="211" text-anchor="middle">User</text></g>
+<path class="d-edge" style="--i:1" d="M90 205H105"/><path class="d-arrow" d="M99 199L107 205L99 211Z"/><path class="d-arrow" d="M96 199L88 205L96 211Z"/>
+<g class="d-node" style="--i:1"><rect x="105" y="40" width="90" height="340"/><text class="d-text" x="150" y="190" text-anchor="middle">API</text><text class="d-text" x="150" y="208" text-anchor="middle">gateway</text><text class="d-item" x="113" y="236">- one door</text><text class="d-item" x="113" y="256">- by path</text></g>
+<path class="d-edge" style="--i:2" d="M195 110H320"/><path class="d-arrow" d="M314 104L322 110L314 116Z"/><path class="d-arrow" d="M201 104L193 110L201 116Z"/><text class="d-label" style="--i:2" x="257" y="98" text-anchor="middle">GET …/weather</text>
+<g class="d-node cmd" style="--i:3"><rect x="320" y="40" width="180" height="160"/><text class="d-text" x="410" y="68" text-anchor="middle">Weather</text><text class="d-text" x="410" y="86" text-anchor="middle">service</text><text class="d-item" x="332" y="114">- check cache first</text><text class="d-item" x="332" y="134">- on miss, read replica</text><text class="d-item" x="332" y="154">- cache it for 10 min</text><text class="d-item" x="332" y="174">- reply with updated_at</text></g>
+<path class="d-edge" style="--i:4" d="M500 75H600"/><path class="d-arrow" d="M594 69L602 75L594 81Z"/><path class="d-arrow" d="M506 69L498 75L506 81Z"/><text class="d-label" style="--i:4" x="550" y="63" text-anchor="middle">1 check</text>
+<g class="d-node gem" style="--i:5"><rect x="600" y="40" width="150" height="70"/><text class="d-text" x="675" y="68" text-anchor="middle">Cache</text><text class="d-sub" x="675" y="90" text-anchor="middle">key to forecast</text></g>
+<path class="d-line" style="--i:5" d="M675 110V130"/>
+<g class="d-note" style="--i:5"><rect x="590" y="130" width="160" height="78"/><text class="d-note-t" x="602" y="150">weather cache</text><text class="d-mono" x="602" y="172">weather:{place_id}</text><text class="d-mono" x="602" y="190">JSON, TTL 10 min</text></g>
+<path class="d-edge" style="--i:6" d="M500 170H550V275H600"/><path class="d-arrow" d="M594 269L602 275L594 281Z"/><path class="d-arrow" d="M506 164L498 170L506 176Z"/><text class="d-label" style="--i:6" x="512" y="158">2 on miss</text>
+<path class="d-edge" style="--i:7" d="M195 300H320"/><path class="d-arrow" d="M314 294L322 300L314 306Z"/><path class="d-arrow" d="M201 294L193 300L201 306Z"/><text class="d-label" style="--i:7" x="257" y="288" text-anchor="middle">GET /places</text>
+<g class="d-node cmd" style="--i:8"><rect x="320" y="230" width="180" height="140"/><text class="d-text" x="410" y="258" text-anchor="middle">Place</text><text class="d-text" x="410" y="276" text-anchor="middle">service</text><text class="d-item" x="332" y="304">- match names by prefix</text><text class="d-item" x="332" y="324">- read the replica</text><text class="d-item" x="332" y="344">- return a page + cursor</text></g>
+<path class="d-edge" style="--i:9" d="M500 315H600"/><path class="d-arrow" d="M594 309L602 315L594 321Z"/><path class="d-arrow" d="M506 309L498 315L506 321Z"/><text class="d-label" style="--i:9" x="550" y="303" text-anchor="middle">read rows</text>
+<g class="d-node chest" style="--i:10"><rect x="600" y="250" width="150" height="130"/><text class="d-text" x="675" y="290" text-anchor="middle">Weather DB</text><text class="d-sub" x="675" y="312" text-anchor="middle">primary + replica</text></g>
+<path class="d-line" style="--i:10" d="M675 380V400"/>
+<g class="d-note" style="--i:10"><rect x="590" y="400" width="160" height="164"/><text class="d-note-t" x="602" y="420">places table</text><text class="d-mono" x="602" y="442">PK place_id</text><text class="d-mono" x="602" y="460">name, lat, lon</text><text class="d-mono" x="602" y="478">index name_lower</text><text class="d-note-t" x="602" y="504">forecasts table</text><text class="d-mono" x="602" y="526">PK place_id</text><text class="d-mono" x="602" y="544">json, updated_at</text></g>
+<g class="d-node furnace" style="--i:11"><rect x="320" y="420" width="180" height="160"/><text class="d-text" x="410" y="448" text-anchor="middle">Refresh</text><text class="d-text" x="410" y="466" text-anchor="middle">job</text><text class="d-item" x="332" y="494">- every 30 minutes</text><text class="d-item" x="332" y="514">- list the places</text><text class="d-item" x="332" y="534">- fetch each forecast</text><text class="d-item" x="332" y="554">- on error keep old row</text></g>
+<path class="d-edge" style="--i:12" d="M500 450H540V355H600"/><path class="d-arrow" d="M594 349L602 355L594 361Z"/><path class="d-arrow" d="M506 444L498 450L506 456Z"/><text class="d-label" style="--i:12" x="528" y="400" text-anchor="end">list, save rows</text>
+<path class="d-edge" style="--i:13" d="M410 580V620"/><path class="d-arrow" d="M404 614L410 622L416 614Z"/><path class="d-arrow" d="M404 586L410 578L416 586Z"/><text class="d-label" style="--i:13" x="422" y="605">fetch forecast</text>
+<g class="d-node" style="--i:14"><rect x="320" y="620" width="180" height="110"/><text class="d-text" x="410" y="648" text-anchor="middle">Weather</text><text class="d-text" x="410" y="666" text-anchor="middle">provider</text><text class="d-item" x="332" y="694">- raw forecast data</text><text class="d-item" x="332" y="714">- limits our calls</text></g>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 205H150V110H410V75H600"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M410 620V450H540V355H600"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Cyan = a forecast read that hits the cache. Gold = the refresh job fetching from the provider and saving the new row.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Put a CDN in front for the busiest cities.</li>
+              <li>Refresh quiet places less often than big cities.</li>
+              <li>Add weather alerts through a queue and workers.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-10-weather-service-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>What if the provider is down for hours?</dt><dd>We keep serving the last saved rows, and <code>updated_at</code> shows their age.</dd></div>
+            <div><dt>What if a huge city's cache entry expires under load?</dt><dd>Many requests miss together, but the replica handles it. Refilling it from one request only is a further step.</dd></div>
+            <div><dt>Why a number for place_id, not the city name?</dt><dd>Names repeat across countries, and a number is a short, stable key.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Calling the provider on every user request.</li>
+            <li>Caching with no expiry, so a forecast stays wrong for days.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Say it in one line: the forecast changes slowly and is read a lot, so refresh on a timer and cache the reads.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>Traffic, refresh and TTL numbers are assumptions. Refreshing on a cache miss instead is also a valid answer if you cover the many-at-once problem.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://redis.io/docs/latest/develop/use/client-side-caching/">Redis docs, caching</a>; Alex Xu, <em>System Design Interview</em> (caching and back-of-envelope estimates); Martin Kleppmann, <em>Designing Data-Intensive Applications</em> (replication). This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-09-online-auction" data-topic="Online auction" data-domain="Real-time messaging" data-date="2026-12-09" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
