@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-11-email-newsletter"><time datetime="2026-12-11">2026-12-11</time><span>Email newsletter: queue the batches, one row per email</span></a></li>
         <li><a href="#2026-12-10-weather-service"><time datetime="2026-12-10">2026-12-10</time><span>Weather service: refresh on a timer, cache the reads</span></a></li>
         <li><a href="#2026-12-09-online-auction"><time datetime="2026-12-09">2026-12-09</time><span>Online auction: one conditional update picks the winner, pub/sub pushes the price</span></a></li>
         <li><a href="#2026-12-08-sensor-data"><time datetime="2026-12-08">2026-12-08</time><span>Sensor data: queue the flood, store by device and time</span></a></li>
@@ -472,6 +473,273 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-11-email-newsletter" data-topic="Email newsletter" data-domain="Queues &amp; async jobs" data-date="2026-12-11" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Queues &amp; async jobs</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-11">11 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design an email newsletter sender</h2>
+        <p class="lede">A writer clicks "Send" and a million inboxes should get the email within the hour: once each, and none for people who opted out. The real question is how to run a huge job safely in the background.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-11-email-newsletter-sec-functional">Features</a>
+          <a href="#2026-12-11-email-newsletter-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-11-email-newsletter-sec-entities">Entities</a>
+          <a href="#2026-12-11-email-newsletter-sec-api">API</a>
+          <a href="#2026-12-11-email-newsletter-sec-hld">Design</a>
+          <a href="#2026-12-11-email-newsletter-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-11-email-newsletter-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">6 terms used below</span></summary>
+          <dl>
+            <div><dt>Load balancer</dt><dd>A machine that spreads incoming requests across several identical servers, so no single one is overloaded.</dd></div>
+            <div><dt>Queue</dt><dd>A waiting line of jobs. One part of the system adds jobs, and another part takes them off one at a time.</dd></div>
+            <div><dt>Worker</dt><dd>A program that takes jobs from a queue and does them, in the background. More workers means more jobs done at once.</dd></div>
+            <div><dt>At-least-once delivery</dt><dd>The queue promises a job is never lost, but it may hand out the same job twice, for example after a crash. Our code must cope with repeats.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It takes over if the main one dies.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-11-email-newsletter-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Send one campaign (a subject and a body) to every subscriber on a list.</li>
+            <li>A subscriber can unsubscribe with one click.</li>
+            <li>The author can see how a campaign is going.</li>
+          </ul>
+          <p class="out">Out of scope: the editor, signup forms, open and click tracking, and our own mail servers (an email provider delivers).</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-11-email-newsletter-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Throughput.</strong> 1 million emails within an hour, with no waiting on the page.</li>
+            <li><strong>No duplicates, no gaps.</strong> Crashes must not cause repeats or misses.</li>
+            <li><strong>Opt-outs are respected.</strong> Mailing someone who left damages trust.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-11-email-newsletter-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Campaign:</strong> subject, body, list, status and counts.</li>
+            <li><strong>Subscriber:</strong> an email on a list, with a status and a secret token.</li>
+            <li><strong>Delivery:</strong> one row per campaign and email, saying whether it was sent.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-11-email-newsletter-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/campaigns</code></div>
+              <p>Create a campaign and start sending. 400 if the subject is empty, 413 if the body is over 1 MB.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "list_id": 77,
+  "subject": "December news",
+  "body_html": "&lt;p&gt;Hello…&lt;/p&gt;" }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "campaign_id": 9012,
+  "status": "sending" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/campaigns/{campaign_id}</code></div>
+              <p>Progress of one campaign. 404 Not Found if unknown.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "status": "sending",
+  "total": 1000000,
+  "sent": 412500, "failed": 12 }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/unsubscribes</code></div>
+              <p>Opt out with the secret token from the email link. A POST, not a GET: mail scanners open links and would unsubscribe people by accident. Repeating it is safe.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "token": "q8Zr…" }</pre></div>
+                <div><span class="io-l">Response 204 No Content</span><pre>(empty)</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-11-email-newsletter-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 1 million subscribers and a one-hour goal: 1,000,000 / 3,600 is about 280 emails a second, so sending must happen in the background. App servers keep no data and sit behind a <dfn class="term" title="A machine that spreads incoming requests across several identical servers, so no single one is overloaded.">load balancer</dfn>. Campaign ids come from a database sequence.</p>
+            <h4>1. Send a campaign</h4>
+            <p>Simplest version: save the campaign, read the list, give each email to the provider and note it in a deliveries table. Fine for 100 subscribers, not a million. Dive 1 fixes that.</p>
+            <h4>2. Unsubscribe</h4>
+            <p>Each email links to a page with the subscriber's random token. We find the row by token (indexed) and set its status to off.</p>
+            <h4>3. See progress</h4>
+            <p>Counting a million rows per refresh is wasteful, so the campaign row keeps a sent count that each batch bumps once.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: campaigns</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>campaign_id</td><td>bigint</td><td>primary key, from a sequence</td></tr>
+                  <tr><td>list_id, subject, body_html</td><td>mixed</td><td>what to send, and to whom</td></tr>
+                  <tr><td>status, total, sent_count, failed_count</td><td>mixed</td><td>draft, sending, done</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: subscribers</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>list_id, email</td><td>bigint, text</td><td>primary key; one list is read as a range</td></tr>
+                  <tr><td>status</td><td>text</td><td>active or off</td></tr>
+                  <tr><td>token</td><td>text</td><td>random, unique index for unsubscribing</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: deliveries</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>campaign_id, email</td><td>bigint, text</td><td>primary key; one row per email per campaign</td></tr>
+                  <tr><td>status, tries</td><td>text, int</td><td>sent or failed, and how many attempts</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple email newsletter sender. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 390" role="img" aria-labelledby="2026-12-11-email-newsletter-d1-t 2026-12-11-email-newsletter-d1-d">
+                <title id="2026-12-11-email-newsletter-d1-t">Simple newsletter sender</title>
+                <desc id="2026-12-11-email-newsletter-d1-d">A client calls an app server. The app server saves and reads rows in one database and hands each email to an email provider, one by one. A sign shows the three tables.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="110" width="80" height="60"/><text class="d-text" x="50" y="146" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 140H200"/><path class="d-arrow" d="M194 134L202 140L194 146Z"/><path class="d-arrow" d="M96 134L88 140L96 146Z"/><text class="d-label" style="--i:1" x="145" y="128" text-anchor="middle">HTTP calls</text>
+<g class="d-node cmd" style="--i:2"><rect x="200" y="40" width="200" height="170"/><text class="d-text" x="300" y="70" text-anchor="middle">App server</text><text class="d-item" x="212" y="98">- save the campaign</text><text class="d-item" x="212" y="118">- read the subscriber list</text><text class="d-item" x="212" y="138">- send each, one by one</text><text class="d-item" x="212" y="158">- note who got it</text><text class="d-item" x="212" y="178">- handle unsubscribes</text></g>
+<path class="d-edge" style="--i:3" d="M400 100H560"/><path class="d-arrow" d="M554 94L562 100L554 106Z"/><path class="d-arrow" d="M406 94L398 100L406 106Z"/><text class="d-label" style="--i:3" x="480" y="88" text-anchor="middle">save, read rows</text>
+<g class="d-node chest" style="--i:4"><rect x="560" y="70" width="190" height="60"/><text class="d-text" x="655" y="106" text-anchor="middle">Database</text></g>
+<path class="d-line" style="--i:4" d="M655 130V150"/>
+<g class="d-note" style="--i:4"><rect x="560" y="150" width="190" height="96"/><text class="d-note-t" x="572" y="170">3 tables</text><text class="d-mono" x="572" y="192">campaigns</text><text class="d-mono" x="572" y="210">subscribers</text><text class="d-mono" x="572" y="228">deliveries</text></g>
+<path class="d-edge" style="--i:5" d="M400 170H480V321H560"/><path class="d-arrow" d="M554 315L562 321L554 327Z"/><path class="d-arrow" d="M406 164L398 170L406 176Z"/><text class="d-label" style="--i:5" x="410" y="158">send mail</text>
+<g class="d-node" style="--i:6"><rect x="560" y="280" width="190" height="92"/><text class="d-text" x="655" y="304" text-anchor="middle">Email provider</text><text class="d-item" x="572" y="332">- delivers the mail</text><text class="d-item" x="572" y="352">- limits our rate</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 140H300V170H480V321H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = a campaign being sent, one email at a time, from inside the request.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why not send during the request?</strong> It would take an hour, requests time out after seconds, and a crash loses our place.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-11-email-newsletter-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we send a million emails without making the author wait?</h4>
+            <p>We need about 280 emails a second for an hour, and the click must return fast.</p>
+            <ol class="options">
+              <li><strong>Send inside the request.</strong> Times out long before it finishes.</li>
+              <li><strong>One background job per campaign.</strong> One process does everything, and a crash loses its place.</li>
+              <li class="pick"><strong>Batches on a <dfn class="term" title="A waiting line of jobs. One part of the system adds jobs, and another part takes them off one at a time.">queue</dfn>, sent by <dfn class="term" title="A program that takes jobs from a queue and does them, in the background. More workers means more jobs done at once.">workers</dfn>.</strong><span class="pick-tag">Pick</span> Many small jobs, shared by many machines.</li>
+            </ol>
+            <p>The campaign service cuts the list into batches of 500: 2,000 jobs, each holding a campaign id and a range of emails. If a worker dies, its job returns to the queue for another. Ten workers at about 30 emails a second give roughly 300 a second, which we assume the provider allows, so worker count is also our brake. If the queue is down we answer 503 and the campaign stays a draft.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we avoid duplicates and missed emails?</h4>
+            <p>The queue gives <dfn class="term" title="The queue promises a job is never lost, but it may hand out the same job twice, for example after a crash. Our code must cope with repeats.">at-least-once delivery</dfn>, so a job can run twice, and single emails can fail.</p>
+            <ol class="options">
+              <li><strong>Send and hope.</strong> A repeated job emails everyone in the batch again.</li>
+              <li><strong>Mark the whole batch done at the end.</strong> A crash halfway still resends the first half.</li>
+              <li class="pick"><strong>One delivery row per email.</strong><span class="pick-tag">Pick</span> A repeated job skips what is already done.</li>
+            </ol>
+            <p>A worker skips an email if its row says sent or the subscriber is off, reading that from the primary, since a stale replica could mail someone who just left. It sends, then records "sent" in bulk every few emails. A crash can still repeat the last few, so we pass the delivery key to the provider as an idempotency key where supported. Failures retry after a growing wait, and after 5 tries are marked failed.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added a queue, workers and a row per email. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> routes each path. Campaigns are rare and heavy while unsubscribes arrive in bursts after a send, so each service scales alone. The database has a <dfn class="term" title="A live copy of a database on another machine. It takes over if the main one dies.">replica</dfn> that takes over if the primary fails.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-11-email-newsletter-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final newsletter sender. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 800" role="img" aria-labelledby="2026-12-11-email-newsletter-d2-t 2026-12-11-email-newsletter-d2-d">
+                <title id="2026-12-11-email-newsletter-d2-t">Final newsletter sender</title>
+                <desc id="2026-12-11-email-newsletter-d2-d">A client goes through an API gateway. POST campaigns and GET campaign requests go to the campaign service, which saves and reads campaign rows in the database and puts one job per batch of 500 emails on a queue. Sender workers pull a batch, check the subscribers and deliveries tables in the database, send each email through the email provider and record it as sent. POST unsubscribes goes to the unsubscribe service, which finds a subscriber by token and marks them off. Signs show what the queue and the database hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="310" width="80" height="60"/><text class="d-text" x="50" y="346" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 340H105"/><path class="d-arrow" d="M99 334L107 340L99 346Z"/><path class="d-arrow" d="M96 334L88 340L96 346Z"/>
+<g class="d-node" style="--i:1"><rect x="105" y="40" width="90" height="730"/><text class="d-text" x="150" y="395" text-anchor="middle">API</text><text class="d-text" x="150" y="413" text-anchor="middle">gateway</text><text class="d-item" x="113" y="441">- one door</text><text class="d-item" x="113" y="461">- by path</text></g>
+<path class="d-edge" style="--i:2" d="M195 90H320"/><path class="d-arrow" d="M314 84L322 90L314 96Z"/><path class="d-arrow" d="M201 84L193 90L201 96Z"/><text class="d-label" style="--i:2" x="257" y="78" text-anchor="middle">POST /campaigns</text>
+<path class="d-edge" style="--i:2" d="M195 170H320"/><path class="d-arrow" d="M314 164L322 170L314 176Z"/><path class="d-arrow" d="M201 164L193 170L201 176Z"/><text class="d-label" style="--i:2" x="257" y="142" text-anchor="middle">GET</text><text class="d-label" style="--i:2" x="257" y="156" text-anchor="middle">/campaigns/{id}</text>
+<g class="d-node cmd" style="--i:3"><rect x="320" y="40" width="180" height="160"/><text class="d-text" x="410" y="68" text-anchor="middle">Campaign</text><text class="d-text" x="410" y="86" text-anchor="middle">service</text><text class="d-item" x="332" y="114">- save the campaign row</text><text class="d-item" x="332" y="134">- cut list into batches</text><text class="d-item" x="332" y="154">- queue a job per batch</text><text class="d-item" x="332" y="174">- show the sent counts</text></g>
+<path class="d-edge" style="--i:4" d="M500 75H600"/><path class="d-arrow" d="M594 69L602 75L594 81Z"/><text class="d-label" style="--i:4" x="550" y="63" text-anchor="middle">1 batch jobs</text>
+<g class="d-node furnace" style="--i:5"><rect x="600" y="40" width="150" height="70"/><text class="d-text" x="675" y="68" text-anchor="middle">Queue</text><text class="d-sub" x="675" y="90" text-anchor="middle">batch jobs</text></g>
+<path class="d-line" style="--i:5" d="M690 110V130"/>
+<g class="d-note" style="--i:5"><rect x="630" y="130" width="120" height="78"/><text class="d-note-t" x="642" y="150">batch job</text><text class="d-mono" x="642" y="172">campaign_id</text><text class="d-mono" x="642" y="190">emails a..b</text></g>
+<path class="d-edge" style="--i:6" d="M615 110V260"/><path class="d-arrow" d="M609 254L615 262L621 254Z"/><text class="d-label" style="--i:6" x="625" y="236">2 pull batch</text>
+<g class="d-node furnace" style="--i:7"><rect x="600" y="260" width="150" height="170"/><text class="d-text" x="675" y="288" text-anchor="middle">Sender</text><text class="d-text" x="675" y="306" text-anchor="middle">workers</text><text class="d-item" x="612" y="334">- pull one batch</text><text class="d-item" x="612" y="354">- skip emails sent</text><text class="d-item" x="612" y="374">- skip opted-out</text><text class="d-item" x="612" y="394">- send via provider</text><text class="d-item" x="612" y="414">- save sent rows</text></g>
+<path class="d-edge" style="--i:8" d="M675 430V480"/><path class="d-arrow" d="M669 474L675 482L681 474Z"/><path class="d-arrow" d="M669 436L675 428L681 436Z"/><text class="d-label" style="--i:8" x="687" y="460">4 send</text>
+<g class="d-node" style="--i:9"><rect x="600" y="480" width="150" height="110"/><text class="d-text" x="675" y="508" text-anchor="middle">Email</text><text class="d-text" x="675" y="526" text-anchor="middle">provider</text><text class="d-item" x="612" y="554">- delivers the mail</text><text class="d-item" x="612" y="574">- limits our rate</text></g>
+<path class="d-edge" style="--i:10" d="M410 200V250"/><path class="d-arrow" d="M404 244L410 252L416 244Z"/><path class="d-arrow" d="M404 206L410 198L416 206Z"/><text class="d-label" style="--i:10" x="420" y="230">save, read rows</text>
+<g class="d-node chest" style="--i:11"><rect x="320" y="250" width="180" height="140"/><text class="d-text" x="410" y="278" text-anchor="middle">Database</text><text class="d-sub" x="410" y="298" text-anchor="middle">primary + replica</text><text class="d-item" x="332" y="326">- primary takes writes</text><text class="d-item" x="332" y="346">- replica copies them</text><text class="d-item" x="332" y="366">- replica takes over</text></g>
+<path class="d-edge" style="--i:12" d="M600 300H500"/><path class="d-arrow" d="M506 294L498 300L506 306Z"/><path class="d-arrow" d="M594 294L602 300L594 306Z"/><text class="d-label" style="--i:12" x="550" y="276" text-anchor="middle">3 check list,</text><text class="d-label" style="--i:12" x="550" y="290" text-anchor="middle">mark sent</text>
+<path class="d-line" style="--i:11" d="M410 390V410"/>
+<g class="d-note" style="--i:11"><rect x="320" y="410" width="190" height="204"/><text class="d-note-t" x="332" y="430">campaigns</text><text class="d-mono" x="332" y="450">PK campaign_id</text><text class="d-mono" x="332" y="468">status, sent_count</text><text class="d-note-t" x="332" y="494">subscribers</text><text class="d-mono" x="332" y="514">PK list_id, email</text><text class="d-mono" x="332" y="532">status, token (index)</text><text class="d-note-t" x="332" y="558">deliveries</text><text class="d-mono" x="332" y="578">PK campaign_id, email</text><text class="d-mono" x="332" y="596">status, tries</text></g>
+<path class="d-edge" style="--i:13" d="M195 710H320"/><path class="d-arrow" d="M314 704L322 710L314 716Z"/><path class="d-arrow" d="M201 704L193 710L201 716Z"/><text class="d-label" style="--i:13" x="257" y="682" text-anchor="middle">POST</text><text class="d-label" style="--i:13" x="257" y="696" text-anchor="middle">/unsubscribes</text>
+<g class="d-node cmd" style="--i:14"><rect x="320" y="650" width="180" height="120"/><text class="d-text" x="410" y="678" text-anchor="middle">Unsubscribe</text><text class="d-text" x="410" y="696" text-anchor="middle">service</text><text class="d-item" x="332" y="724">- find row by token</text><text class="d-item" x="332" y="744">- mark subscriber off</text></g>
+<path class="d-edge" style="--i:15" d="M500 710H520V370H500"/><path class="d-arrow" d="M506 364L498 370L506 376Z"/><path class="d-arrow" d="M506 704L498 710L506 716Z"/><text class="d-label" style="--i:15" x="532" y="650">find, mark off</text>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 340H150V90H410V75H615V335H675V480"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.48;0.85;1" calcMode="linear" path="M90 340H150V170H410V250"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.48;0.49;0.84;0.85;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = a new campaign: queued as batches, pulled by workers, sent through the provider. Cyan = the author checking progress.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Handle bounces and spam complaints: the provider reports them, and we mark those addresses off.</li>
+              <li>Schedule a campaign for a later time.</li>
+              <li>Track opens and clicks in a log that a background job counts.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-11-email-newsletter-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>What if a worker crashes halfway through a batch?</dt><dd>Its job returns to the queue, and the next worker skips emails already marked sent.</dd></div>
+            <div><dt>What if the list has 100 million people?</dt><dd>More workers, a higher provider limit, and subscribers split across databases by list.</dd></div>
+            <div><dt>Why a random token in the unsubscribe link, not the email address?</dt><dd>Anyone could unsubscribe anyone else by guessing addresses.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Sending inside the web request, or from one long job with no progress record.</li>
+            <li>Assuming the queue delivers each job exactly once.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Say it in one line: batches on a queue, and one row per email so repeats are harmless.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>All the numbers are assumptions. Exactly-once is not realistic, so "at-least-once plus skipping what is done" is the usual answer.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/standard-queues.html">AWS docs, standard queues (at-least-once delivery)</a>; Alex Xu, <em>System Design Interview</em> Vol. 1 (notification system); Kleppmann, <em>Designing Data-Intensive Applications</em> (message brokers). This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-10-weather-service" data-topic="Weather service" data-domain="Read-heavy lookup" data-date="2026-12-10" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
