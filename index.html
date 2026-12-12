@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-12-bike-sharing"><time datetime="2026-12-12">2026-12-12</time><span>Bike sharing: cache the map, let the database pick the rider</span></a></li>
         <li><a href="#2026-12-11-email-newsletter"><time datetime="2026-12-11">2026-12-11</time><span>Email newsletter: queue the batches, one row per email</span></a></li>
         <li><a href="#2026-12-10-weather-service"><time datetime="2026-12-10">2026-12-10</time><span>Weather service: refresh on a timer, cache the reads</span></a></li>
         <li><a href="#2026-12-09-online-auction"><time datetime="2026-12-09">2026-12-09</time><span>Online auction: one conditional update picks the winner, pub/sub pushes the price</span></a></li>
@@ -473,6 +474,277 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-12-bike-sharing" data-topic="Bike sharing" data-domain="Geo &amp; location" data-date="2026-12-12" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Geo &amp; location</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-12">12 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design a bike-sharing app</h2>
+        <p class="lede">You open the app, see which stations near you have bikes, unlock one, ride, and drop it at another station. Many people watch the map, but each bike can go to only one person.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-12-bike-sharing-sec-functional">Features</a>
+          <a href="#2026-12-12-bike-sharing-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-12-bike-sharing-sec-entities">Entities</a>
+          <a href="#2026-12-12-bike-sharing-sec-api">API</a>
+          <a href="#2026-12-12-bike-sharing-sec-hld">Design</a>
+          <a href="#2026-12-12-bike-sharing-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-12-bike-sharing-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">8 terms used below</span></summary>
+          <dl>
+            <div><dt>Load balancer</dt><dd>A machine that spreads incoming requests across several identical servers, so no single one is overloaded.</dd></div>
+            <div><dt>Queue</dt><dd>A waiting line of jobs. One part of the system adds jobs, and another part takes them off one at a time.</dd></div>
+            <div><dt>Worker</dt><dd>A program that takes jobs from a queue and does them in the background, so the user does not wait.</dd></div>
+            <div><dt>Cache</dt><dd>A fast memory store that keeps answers we already worked out, so we do not ask the database again.</dd></div>
+            <div><dt>TTL</dt><dd>"Time to live": how long a cached answer is kept before it expires and is rebuilt.</dd></div>
+            <div><dt>Conditional update</dt><dd>A database write that only happens if a rule is true at that moment, such as "only if the bike is still free". The database checks and writes in one step.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It serves reads, and takes over if the main one dies.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-12-bike-sharing-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>See the stations near me and how many bikes each has free.</li>
+            <li>Unlock a bike and start a ride.</li>
+            <li>End the ride at a station and get charged.</li>
+          </ul>
+          <p class="out">Out of scope: the lock hardware, live bike GPS, booking ahead, and the payment provider's inside.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-12-bike-sharing-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Fast map.</strong> Everyone opens the map before riding, so reads far outnumber rides.</li>
+            <li><strong>One rider per bike.</strong> Two people must never unlock the same bike.</li>
+            <li><strong>Correct bills.</strong> Each ride is charged once, even if a step is retried.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-12-bike-sharing-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Station:</strong> a name, a location and a count of free bikes.</li>
+            <li><strong>Bike:</strong> its status (free or in use) and the station it is at.</li>
+            <li><strong>Ride:</strong> who rode which bike, start and end time, and the fare.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-12-bike-sharing-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/stations?lat=12.97&amp;lng=77.59&amp;radius_m=1000&amp;cursor=…</code></div>
+              <p>Stations near a point, nearest first, one page at a time. 400 if the location is missing.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "stations": [
+    { "station_id": 41, "name": "Park Gate",
+      "lat": 12.971, "lng": 77.592,
+      "bikes_free": 6 } ],
+  "next_cursor": "c2f…" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/rides</code></div>
+              <p>Unlock a bike. The rider comes from the auth token. 409 Conflict if someone else just took it, or the rider already has a ride.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "bike_id": 8812 }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "ride_id": 55021,
+  "started_at": "2026-12-12T07:30:00Z" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method patch">PATCH</span><code>/rides/{ride_id}</code></div>
+              <p>End the ride at a station. Repeating it returns the same result. 404 if the ride is not this rider's.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "station_id": 17 }</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "status": "ended",
+  "minutes": 18, "fare": 45 }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-12-bike-sharing-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume one city with 2,000 stations and 50,000 rides a day: about 0.6 rides a second, which one database handles easily. Map views are the heavy part. App servers keep no data and sit behind a <dfn class="term" title="A machine that spreads incoming requests across several identical servers, so no single one is overloaded.">load balancer</dfn>. Ride ids come from a database sequence.</p>
+            <h4>1. See stations near me</h4>
+            <p>Two thousand stations is only about 200 KB. So we load the city's stations, work out each distance with simple maths, and return the nearest page.</p>
+            <h4>2. Unlock a bike</h4>
+            <p>One transaction marks the bike in use, adds a ride row and lowers the station's free count (dive 2).</p>
+            <h4>3. End the ride</h4>
+            <p>We mark the ride ended, park the bike at the new station, and work out the fare from our own clock, never the phone's. The card charge is slow, so it goes on a <dfn class="term" title="A waiting line of jobs. One part of the system adds jobs, and another part takes them off one at a time.">queue</dfn> for <dfn class="term" title="A program that takes jobs from a queue and does them in the background, so the user does not wait.">workers</dfn>.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: stations</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>station_id</td><td>bigint</td><td>primary key</td></tr>
+                  <tr><td>city_id</td><td>bigint</td><td>index: all stations of one city</td></tr>
+                  <tr><td>lat, lng, name, bikes_free</td><td>mixed</td><td>where it is, and how many bikes</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: bikes</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>bike_id</td><td>bigint</td><td>primary key</td></tr>
+                  <tr><td>status, station_id</td><td>text, bigint</td><td>free or in_use; station is empty while riding</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: rides</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>ride_id</td><td>bigint</td><td>primary key, from a sequence</td></tr>
+                  <tr><td>bike_id, rider_id</td><td>bigint</td><td>rider_id index: one open ride per rider</td></tr>
+                  <tr><td>started_at, ended_at, fare, paid</td><td>mixed</td><td>paid flips once the charge works</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple bike-sharing design. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 340" role="img" aria-labelledby="2026-12-12-bike-sharing-d1-t 2026-12-12-bike-sharing-d1-d">
+                <title id="2026-12-12-bike-sharing-d1-t">Simple bike-sharing design</title>
+                <desc id="2026-12-12-bike-sharing-d1-d">A client calls an app server. The app server reads stations, bikes and rides from one database and writes them when a bike is unlocked or returned. A sign shows the three tables.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="110" width="80" height="60"/><text class="d-text" x="50" y="146" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 140H200"/><path class="d-arrow" d="M194 134L202 140L194 146Z"/><path class="d-arrow" d="M96 134L88 140L96 146Z"/><text class="d-label" style="--i:1" x="145" y="128" text-anchor="middle">HTTP calls</text>
+<g class="d-node cmd" style="--i:2"><rect x="200" y="40" width="200" height="170"/><text class="d-text" x="300" y="70" text-anchor="middle">App server</text><text class="d-item" x="212" y="98">- list stations near me</text><text class="d-item" x="212" y="118">- unlock a bike</text><text class="d-item" x="212" y="138">- end a ride, set fare</text><text class="d-item" x="212" y="158">- charge the card</text></g>
+<path class="d-edge" style="--i:3" d="M400 100H560"/><path class="d-arrow" d="M554 94L562 100L554 106Z"/><path class="d-arrow" d="M406 94L398 100L406 106Z"/><text class="d-label" style="--i:3" x="480" y="88" text-anchor="middle">read, write rows</text>
+<g class="d-node chest" style="--i:4"><rect x="560" y="70" width="190" height="60"/><text class="d-text" x="655" y="106" text-anchor="middle">Database</text></g>
+<path class="d-line" style="--i:4" d="M655 130V150"/>
+<g class="d-note" style="--i:4"><rect x="560" y="150" width="190" height="96"/><text class="d-note-t" x="572" y="170">3 tables</text><text class="d-mono" x="572" y="192">stations</text><text class="d-mono" x="572" y="210">bikes</text><text class="d-mono" x="572" y="228">rides</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 140H300V100H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = a ride being unlocked: one server, one database, and the card charged inside the request.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why no geohash or map index?</strong> Filtering 2,000 stations is simple and fast. An index pays off with millions of points.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-12-bike-sharing-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we keep the map fast?</h4>
+            <p>Assume 1,000 map opens a second at peak.</p>
+            <ol class="options">
+              <li><strong>Query the database every time.</strong> Always fresh, but wasteful.</li>
+              <li><strong>A map index per request.</strong> Overkill for a small city.</li>
+              <li class="pick"><strong>Cache the city's station list.</strong><span class="pick-tag">Pick</span> One shared answer per city.</li>
+            </ol>
+            <p>The station service checks the <dfn class="term" title="A fast memory store that keeps answers we already worked out, so we do not ask the database again.">cache</dfn> first. The key is the city id, the value is its stations with free counts, and the <dfn class="term" title="Time to live: how long a cached answer is kept before it expires and is rebuilt.">TTL</dfn> is 10 seconds. On a miss it reads the replica and refills the cache. A count may be 10 seconds old: the unlock is the real check. If the cache is down, reads go to the replica.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we make sure only one rider gets a bike?</h4>
+            <p>Two people can tap "unlock" on the same bike in the same moment.</p>
+            <ol class="options">
+              <li><strong>Check, then write.</strong> Both see "free" and both unlock it.</li>
+              <li><strong>Lock the bike in the app server.</strong> Breaks with several servers.</li>
+              <li class="pick"><strong>A <dfn class="term" title="A database write that only happens if a rule is true at that moment, such as only if the bike is still free. The database checks and writes in one step.">conditional update</dfn>.</strong><span class="pick-tag">Pick</span> The database decides, in one step.</li>
+            </ol>
+            <p>"Set in use where bike_id is 8812 and status is free" changes one row or none. If none, we answer 409. The same transaction adds the ride and lowers the station count, and it uses the primary, never a replica. A worker skips rides already marked paid, so a repeated charge job cannot double-charge. If the queue is down the ride still ends, and unpaid rides are queued later.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added a cache, a conditional update and a queue. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> routes by path. Map reads far outnumber rides, so the station service scales alone. The database has a <dfn class="term" title="A live copy of a database on another machine. It serves reads, and takes over if the main one dies.">replica</dfn> that serves the map and takes over if the primary fails.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-12-bike-sharing-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final bike-sharing system. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 870" role="img" aria-labelledby="2026-12-12-bike-sharing-d2-t 2026-12-12-bike-sharing-d2-d">
+                <title id="2026-12-12-bike-sharing-d2-t">Final bike-sharing system</title>
+                <desc id="2026-12-12-bike-sharing-d2-d">A client goes through an API gateway. POST rides and PATCH rides requests go to the ride service, which unlocks bikes and ends rides with conditional updates on the database primary and puts a charge job on a queue. Billing workers pull charge jobs, check and mark the ride as paid in the database, and charge the card through a payment provider. GET stations goes to the station service, which checks a cache of each city's stations first and on a miss reads the database replica and refills the cache. Signs show what the queue, the database and the cache hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="310" width="80" height="60"/><text class="d-text" x="50" y="346" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 340H105"/><path class="d-arrow" d="M99 334L107 340L99 346Z"/><path class="d-arrow" d="M96 334L88 340L96 346Z"/>
+<g class="d-node" style="--i:1"><rect x="105" y="40" width="90" height="810"/><text class="d-text" x="150" y="395" text-anchor="middle">API</text><text class="d-text" x="150" y="413" text-anchor="middle">gateway</text><text class="d-item" x="113" y="441">- one door</text><text class="d-item" x="113" y="461">- by path</text></g>
+<path class="d-edge" style="--i:2" d="M195 90H320"/><path class="d-arrow" d="M314 84L322 90L314 96Z"/><path class="d-arrow" d="M201 84L193 90L201 96Z"/><text class="d-label" style="--i:2" x="257" y="58" text-anchor="middle">POST /rides</text><text class="d-label" style="--i:2" x="257" y="74" text-anchor="middle">PATCH /rides/{id}</text>
+<g class="d-node cmd" style="--i:3"><rect x="320" y="40" width="180" height="160"/><text class="d-text" x="410" y="68" text-anchor="middle">Ride</text><text class="d-text" x="410" y="86" text-anchor="middle">service</text><text class="d-item" x="332" y="114">- unlock if bike free</text><text class="d-item" x="332" y="134">- end ride, set fare</text><text class="d-item" x="332" y="154">- refuse if 2nd ride</text><text class="d-item" x="332" y="174">- queue the charge</text></g>
+<path class="d-edge" style="--i:4" d="M500 75H600"/><path class="d-arrow" d="M594 69L602 75L594 81Z"/><text class="d-label" style="--i:4" x="550" y="63" text-anchor="middle">2 charge job</text>
+<g class="d-node furnace" style="--i:5"><rect x="600" y="40" width="150" height="70"/><text class="d-text" x="675" y="68" text-anchor="middle">Queue</text><text class="d-sub" x="675" y="90" text-anchor="middle">charge jobs</text></g>
+<path class="d-line" style="--i:5" d="M690 110V130"/>
+<g class="d-note" style="--i:5"><rect x="630" y="130" width="120" height="78"/><text class="d-note-t" x="642" y="150">charge job</text><text class="d-mono" x="642" y="172">ride_id</text><text class="d-mono" x="642" y="190">fare</text></g>
+<path class="d-edge" style="--i:6" d="M615 110V260"/><path class="d-arrow" d="M609 254L615 262L621 254Z"/><text class="d-label" style="--i:6" x="625" y="236">3 pull job</text>
+<g class="d-node furnace" style="--i:7"><rect x="600" y="260" width="150" height="170"/><text class="d-text" x="675" y="288" text-anchor="middle">Billing</text><text class="d-text" x="675" y="306" text-anchor="middle">workers</text><text class="d-item" x="612" y="334">- pull one job</text><text class="d-item" x="612" y="354">- skip if paid</text><text class="d-item" x="612" y="374">- charge the card</text><text class="d-item" x="612" y="394">- mark ride paid</text></g>
+<path class="d-edge" style="--i:8" d="M675 430V480"/><path class="d-arrow" d="M669 474L675 482L681 474Z"/><path class="d-arrow" d="M669 436L675 428L681 436Z"/><text class="d-label" style="--i:8" x="687" y="460">5 charge</text>
+<g class="d-node" style="--i:9"><rect x="600" y="480" width="150" height="110"/><text class="d-text" x="675" y="508" text-anchor="middle">Payment</text><text class="d-text" x="675" y="526" text-anchor="middle">provider</text><text class="d-item" x="612" y="554">- takes the money</text><text class="d-item" x="612" y="574">- ignores repeats</text></g>
+<path class="d-edge" style="--i:10" d="M410 200V250"/><path class="d-arrow" d="M404 244L410 252L416 244Z"/><path class="d-arrow" d="M404 206L410 198L416 206Z"/><text class="d-label" style="--i:10" x="420" y="230">1 unlock, end</text>
+<g class="d-node chest" style="--i:11"><rect x="320" y="250" width="180" height="140"/><text class="d-text" x="410" y="278" text-anchor="middle">Database</text><text class="d-sub" x="410" y="298" text-anchor="middle">primary + replica</text><text class="d-item" x="332" y="326">- primary takes writes</text><text class="d-item" x="332" y="346">- replica serves map</text><text class="d-item" x="332" y="366">- replica takes over</text></g>
+<path class="d-edge" style="--i:12" d="M600 300H500"/><path class="d-arrow" d="M506 294L498 300L506 306Z"/><path class="d-arrow" d="M594 294L602 300L594 306Z"/><text class="d-label" style="--i:12" x="550" y="276" text-anchor="middle">4 mark paid</text>
+<path class="d-line" style="--i:11" d="M410 390V410"/>
+<g class="d-note" style="--i:11"><rect x="320" y="410" width="190" height="244"/><text class="d-note-t" x="332" y="430">stations</text><text class="d-mono" x="332" y="450">PK station_id</text><text class="d-mono" x="332" y="468">city_id (index)</text><text class="d-mono" x="332" y="486">lat, lng, bikes_free</text><text class="d-note-t" x="332" y="512">bikes</text><text class="d-mono" x="332" y="532">PK bike_id</text><text class="d-mono" x="332" y="550">status, station_id</text><text class="d-note-t" x="332" y="576">rides</text><text class="d-mono" x="332" y="596">PK ride_id</text><text class="d-mono" x="332" y="614">bike_id, rider_id</text><text class="d-mono" x="332" y="632">started, ended, fare</text></g>
+<path class="d-edge" style="--i:13" d="M195 760H320"/><path class="d-arrow" d="M314 754L322 760L314 766Z"/><path class="d-arrow" d="M201 754L193 760L201 766Z"/><text class="d-label" style="--i:13" x="257" y="748" text-anchor="middle">GET /stations</text>
+<g class="d-node cmd" style="--i:14"><rect x="320" y="690" width="180" height="140"/><text class="d-text" x="410" y="718" text-anchor="middle">Station</text><text class="d-text" x="410" y="736" text-anchor="middle">service</text><text class="d-item" x="332" y="764">- get city's stations</text><text class="d-item" x="332" y="784">- sort by distance</text><text class="d-item" x="332" y="804">- return one page</text></g>
+<path class="d-edge" style="--i:15" d="M500 720H520V370H500"/><path class="d-arrow" d="M506 364L498 370L506 376Z"/><path class="d-arrow" d="M506 714L498 720L506 726Z"/><text class="d-label" style="--i:15" x="532" y="640">on miss, read</text>
+<path class="d-edge" style="--i:16" d="M500 795H600"/><path class="d-arrow" d="M594 789L602 795L594 801Z"/><path class="d-arrow" d="M506 789L498 795L506 801Z"/><text class="d-label" style="--i:16" x="550" y="783" text-anchor="middle">check first</text>
+<g class="d-node gem" style="--i:17"><rect x="600" y="760" width="150" height="70"/><text class="d-text" x="675" y="788" text-anchor="middle">Cache</text><text class="d-sub" x="675" y="810" text-anchor="middle">city stations</text></g>
+<path class="d-line" style="--i:17" d="M675 760V740"/>
+<g class="d-note" style="--i:17"><rect x="600" y="662" width="150" height="78"/><text class="d-note-t" x="612" y="682">city:{id}</text><text class="d-mono" x="612" y="704">stations + free</text><text class="d-mono" x="612" y="722">TTL 10 s</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 340H150V90H410V75H615V335H675V480"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.48;0.85;1" calcMode="linear" path="M90 340H150V760H410V795H600"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.48;0.49;0.84;0.85;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = ending a ride: saved on the primary, then a charge job is queued, pulled by a worker and sent to the provider. Cyan = a rider opening the map, answered from the cache.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Send each bike's live position, and show riders a trip map.</li>
+              <li>Predict which stations will run empty and move bikes there.</li>
+              <li>Split stations across databases by city once there are many cities.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-12-bike-sharing-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>What if the map says a bike is free but it was just taken?</dt><dd>The unlock fails with 409, and the app suggests the next bike. The map is only a hint.</dd></div>
+            <div><dt>What if a rider never returns the bike?</dt><dd>A timer flags long rides, and we cap the fare and alert support.</dd></div>
+            <div><dt>What if the city has a million stations?</dt><dd>Now a map index (geohash or quadtree) earns its place, and the data is split by region.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Checking "is the bike free?" in code, then writing: two riders can pass the check.</li>
+            <li>Using the phone's clock for the fare, or charging the card inside the request.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Reads may be a little stale and cached; the unlock must be exact, so the database decides.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>The traffic numbers are assumptions. A map index or an in-memory store for bike status are also valid answers, so say why you picked yours.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://www.hellointerview.com/learn/system-design/problem-breakdowns/yelp">Hello Interview, Yelp breakdown (nearby search)</a>; <a href="https://redis.io/docs/latest/commands/expire/">Redis docs, key expiry (TTL)</a>; Alex Xu, <em>System Design Interview</em> Vol. 2 (proximity service). This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-11-email-newsletter" data-topic="Email newsletter" data-domain="Queues &amp; async jobs" data-date="2026-12-11" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
