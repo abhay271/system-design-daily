@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-13-podcast-app"><time datetime="2026-12-13">2026-12-13</time><span>Podcast app: upload straight to storage, play from a CDN</span></a></li>
         <li><a href="#2026-12-12-bike-sharing"><time datetime="2026-12-12">2026-12-12</time><span>Bike sharing: cache the map, let the database pick the rider</span></a></li>
         <li><a href="#2026-12-11-email-newsletter"><time datetime="2026-12-11">2026-12-11</time><span>Email newsletter: queue the batches, one row per email</span></a></li>
         <li><a href="#2026-12-10-weather-service"><time datetime="2026-12-10">2026-12-10</time><span>Weather service: refresh on a timer, cache the reads</span></a></li>
@@ -474,6 +475,287 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-13-podcast-app" data-topic="Podcast app" data-domain="Media &amp; files" data-date="2026-12-13" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Media &amp; files</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-13">13 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design a podcast app</h2>
+        <p class="lede">A creator uploads a long audio episode. Thousands of listeners press play, skip around in it, close the app, and expect to pick up where they stopped.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-13-podcast-app-sec-functional">Features</a>
+          <a href="#2026-12-13-podcast-app-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-13-podcast-app-sec-entities">Entities</a>
+          <a href="#2026-12-13-podcast-app-sec-api">API</a>
+          <a href="#2026-12-13-podcast-app-sec-hld">Design</a>
+          <a href="#2026-12-13-podcast-app-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-13-podcast-app-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">8 terms used below</span></summary>
+          <dl>
+            <div><dt>Load balancer</dt><dd>A machine that spreads incoming requests across several identical servers, so no single one is overloaded.</dd></div>
+            <div><dt>Blob storage</dt><dd>A service that stores big files (audio, video, images) cheaply and reliably. S3 is the best-known one. A database would be a poor place for them.</dd></div>
+            <div><dt>Pre-signed URL</dt><dd>A web link we create that lets someone upload or download one specific file for a short time, without needing an account on the storage.</dd></div>
+            <div><dt>Queue</dt><dd>A waiting line of jobs. One part of the system adds jobs, and another part takes them off one at a time.</dd></div>
+            <div><dt>Worker</dt><dd>A program that takes jobs from a queue and does them in the background, so the user does not wait.</dd></div>
+            <div><dt>CDN</dt><dd>A network of servers around the world that keep copies of popular files, so each listener downloads from one nearby.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It serves reads, and takes over if the main one dies.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-13-podcast-app-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>A creator uploads an episode.</li>
+            <li>A listener plays an episode, and can skip around in it.</li>
+            <li>The app remembers where each listener stopped.</li>
+          </ul>
+          <p class="out">Out of scope: recommendations, search, following shows, payments and downloading for offline.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-13-podcast-app-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Smooth playback anywhere.</strong> Audio files are big, and a pause to buffer makes people quit.</li>
+            <li><strong>Reliable big uploads.</strong> An episode can be hundreds of MB, sent from a phone on a weak connection.</li>
+            <li><strong>Cheap position saves.</strong> Every listener saves their spot all the time, so it must be a very small write.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-13-podcast-app-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Show:</strong> a name and its owner.</li>
+            <li><strong>Episode:</strong> a title, a status (processing or published) and where its audio file lives.</li>
+            <li><strong>Progress:</strong> how many seconds of an episode one listener has heard.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-13-podcast-app-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/shows/{show_id}/episodes</code></div>
+              <p>Create an episode and get a link to upload its audio. The creator comes from the auth token. 403 if the show is not theirs, 400 if the file is over 300 MB (an assumed limit).</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "title": "Ep 12: Sleep",
+  "size_bytes": 120000000 }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "episode_id": 9031,
+  "status": "processing",
+  "upload_url": "https://…" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/episodes/{episode_id}</code></div>
+              <p>Get what the player needs. 404 while the episode is still processing.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "title": "Ep 12: Sleep",
+  "audio_url": "https://cdn…/9031",
+  "position_sec": 754 }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method put">PUT</span><code>/episodes/{episode_id}/progress</code></div>
+              <p>Save the listener's spot.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "position_sec": 780 }</pre></div>
+                <div><span class="io-l">Response 204 No Content</span><pre>(none)</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-13-podcast-app-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 100,000 people listening at once. Audio is the heavy part, so our servers must never carry it. App servers keep no data and sit behind a <dfn class="term" title="A machine that spreads incoming requests across several identical servers, so no single one is overloaded.">load balancer</dfn>. Episode ids come from a database sequence.</p>
+            <h4>1. Upload an episode</h4>
+            <p>The app server saves an episode row marked "processing" and returns a <dfn class="term" title="A web link we create that lets someone upload or download one specific file for a short time, without needing an account on the storage.">pre-signed URL</dfn>. The creator's app sends the file straight into <dfn class="term" title="A service that stores big files (audio, video, images) cheaply and reliably. S3 is the best-known one. A database would be a poor place for them.">blob storage</dfn>. Storage then drops an "upload done" message on a <dfn class="term" title="A waiting line of jobs. One part of the system adds jobs, and another part takes them off one at a time.">queue</dfn>. A <dfn class="term" title="A program that takes jobs from a queue and does them in the background, so the user does not wait.">worker</dfn> makes a smaller copy at a standard quality and flips the episode to "published".</p>
+            <h4>2. Play an episode</h4>
+            <p>The app server returns the title, the saved position and an audio link. The link points to a <dfn class="term" title="A network of servers around the world that keep copies of popular files, so each listener downloads from one nearby.">CDN</dfn>, so the bytes never pass through our servers (dive 2).</p>
+            <h4>3. Remember the spot</h4>
+            <p>The app sends the position every 60 seconds and on pause. One row per listener and episode is overwritten each time. That is about 1,700 writes a second (100,000 divided by 60). Each one is a tiny write by primary key, which one database handles. Losing a minute in a crash is fine.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: shows</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>show_id</td><td>bigint</td><td>primary key</td></tr>
+                  <tr><td>owner_id, name</td><td>mixed</td><td>who may upload to it</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: episodes</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>episode_id</td><td>bigint</td><td>primary key, from a sequence</td></tr>
+                  <tr><td>show_id</td><td>bigint</td><td>index: a show's episodes</td></tr>
+                  <tr><td>title, status, audio_key</td><td>mixed</td><td>audio_key is the file's path in storage</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: progress</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>user_id, episode_id</td><td>bigint, bigint</td><td>primary key together</td></tr>
+                  <tr><td>position_sec, updated_at</td><td>int, time</td><td>overwritten on every save</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple podcast design. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 410" role="img" aria-labelledby="2026-12-13-podcast-app-d1-t 2026-12-13-podcast-app-d1-d">
+                <title id="2026-12-13-podcast-app-d1-t">Simple podcast design</title>
+                <desc id="2026-12-13-podcast-app-d1-d">A client calls one app server, which reads and writes shows, episodes and progress in a database. The client sends and receives audio files directly with blob storage. Signs show what the database and the storage hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="125" width="80" height="60"/><text class="d-text" x="50" y="161" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 155H200"/><path class="d-arrow" d="M194 149L202 155L194 161Z"/><path class="d-arrow" d="M96 149L88 155L96 161Z"/><text class="d-label" style="--i:1" x="145" y="143" text-anchor="middle">HTTP calls</text>
+<g class="d-node cmd" style="--i:2"><rect x="200" y="40" width="200" height="170"/><text class="d-text" x="300" y="70" text-anchor="middle">App server</text><text class="d-item" x="212" y="98">- sign an upload link</text><text class="d-item" x="212" y="118">- save the episode row</text><text class="d-item" x="212" y="138">- give the audio link</text><text class="d-item" x="212" y="158">- save listening spot</text></g>
+<path class="d-edge" style="--i:3" d="M400 70H560"/><path class="d-arrow" d="M554 64L562 70L554 76Z"/><path class="d-arrow" d="M406 64L398 70L406 76Z"/><text class="d-label" style="--i:3" x="480" y="58" text-anchor="middle">read, write rows</text>
+<g class="d-node chest" style="--i:4"><rect x="560" y="40" width="190" height="60"/><text class="d-text" x="655" y="76" text-anchor="middle">Database</text></g>
+<path class="d-line" style="--i:4" d="M655 100V120"/>
+<g class="d-note" style="--i:4"><rect x="560" y="120" width="190" height="96"/><text class="d-note-t" x="572" y="140">3 tables</text><text class="d-mono" x="572" y="162">shows</text><text class="d-mono" x="572" y="180">episodes</text><text class="d-mono" x="572" y="198">progress</text></g>
+<path class="d-edge" style="--i:5" d="M50 185V270H560"/><path class="d-arrow" d="M554 264L562 270L554 276Z"/><path class="d-arrow" d="M44 193L50 185L56 193Z"/><text class="d-label" style="--i:5" x="300" y="258" text-anchor="middle">audio files in and out</text>
+<g class="d-node chest" style="--i:6"><rect x="560" y="240" width="190" height="60"/><text class="d-text" x="655" y="276" text-anchor="middle">Blob storage</text></g>
+<path class="d-line" style="--i:6" d="M655 300V320"/>
+<g class="d-note" style="--i:6"><rect x="560" y="320" width="190" height="78"/><text class="d-note-t" x="572" y="340">audio files</text><text class="d-mono" x="572" y="362">path = episode id</text><text class="d-mono" x="572" y="380">bytes of the audio</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 155H300V70H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.48;0.85;1" calcMode="linear" path="M50 185V270H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.48;0.49;0.84;0.85;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = creating an episode: the row goes through the app server, while the audio itself goes straight to storage and back out again.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why no cache for episode info?</strong> The heavy part is the audio, and the CDN is already its cache. Episode and progress rows are tiny reads by primary key, which the database handles.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-13-podcast-app-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we make big uploads reliable?</h4>
+            <p>A 120 MB upload on a weak connection often drops halfway.</p>
+            <ol class="options">
+              <li><strong>Send it through our app server.</strong> Ties up servers, and a drop restarts everything.</li>
+              <li><strong>One upload straight to storage.</strong> Skips our servers, but a drop still restarts it.</li>
+              <li class="pick"><strong>Straight to storage, in parts.</strong><span class="pick-tag">Pick</span> Each part is retried alone.</li>
+            </ol>
+            <p>The app cuts the file into parts of about 10 MB and sends each one to storage with the pre-signed URL, which expires after an hour. A failed part is sent again. If the queue is down, the file is still safe, and a check every few minutes re-queues episodes stuck on "processing". Workers skip episodes already published, so repeated jobs are harmless.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we keep playback smooth worldwide?</h4>
+            <p>A listener in Chennai should not wait on a far-away file.</p>
+            <ol class="options">
+              <li><strong>Stream from our app servers.</strong> Costly, and ties servers up for hours.</li>
+              <li><strong>Play straight from blob storage.</strong> Simple, but far away for many listeners.</li>
+              <li class="pick"><strong>Put a CDN in front.</strong><span class="pick-tag">Pick</span> Each listener downloads from a nearby copy.</li>
+            </ol>
+            <p>The CDN's key is the file path and its value is the audio bytes. Files never change once published, so a TTL of a day is safe. On a miss, the CDN fetches the file once from storage. Players ask for byte ranges (answered with 206 Partial Content), so skipping ahead does not download the whole file.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added direct uploads, a queue with workers, and a CDN. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> routes by path. Uploads are rare and bring slow work, while plays and saves never stop, so those two services scale separately. The database has a <dfn class="term" title="A live copy of a database on another machine. It serves reads, and takes over if the main one dies.">replica</dfn> that serves reads and takes over if the primary fails.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-13-podcast-app-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final podcast system. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 1060" role="img" aria-labelledby="2026-12-13-podcast-app-d2-t 2026-12-13-podcast-app-d2-d">
+                <title id="2026-12-13-podcast-app-d2-t">Final podcast system</title>
+                <desc id="2026-12-13-podcast-app-d2-d">A client goes through an API gateway. POST episodes goes to the upload service, which saves an episode row in the database and returns a signed link. The client then uploads the file in parts straight to blob storage. Storage puts an upload done message on a queue, and workers pull it, read the raw file, save a smaller copy to storage and mark the episode published in the database. GET and PUT episode requests go to the playback service, which reads and saves episode and progress rows in the database and returns a CDN audio link. The client plays audio from the CDN, which fetches files from blob storage on a miss. Signs show what the database, storage, queue and CDN hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="500" width="80" height="60"/><text class="d-text" x="50" y="536" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 530H105"/><path class="d-arrow" d="M99 524L107 530L99 536Z"/><path class="d-arrow" d="M96 524L88 530L96 536Z"/>
+<g class="d-node" style="--i:1"><rect x="105" y="100" width="90" height="940"/><text class="d-text" x="150" y="565" text-anchor="middle">API</text><text class="d-text" x="150" y="583" text-anchor="middle">gateway</text><text class="d-item" x="113" y="611">- one door</text><text class="d-item" x="113" y="631">- by path</text></g>
+<path class="d-edge" style="--i:2" d="M195 150H320"/><path class="d-arrow" d="M314 144L322 150L314 156Z"/><path class="d-arrow" d="M201 144L193 150L201 156Z"/><text class="d-label" style="--i:2" x="257" y="118" text-anchor="middle">POST /shows/</text><text class="d-label" style="--i:2" x="257" y="134" text-anchor="middle">{id}/episodes</text>
+<g class="d-node cmd" style="--i:3"><rect x="320" y="100" width="180" height="160"/><text class="d-text" x="410" y="128" text-anchor="middle">Upload</text><text class="d-text" x="410" y="146" text-anchor="middle">service</text><text class="d-item" x="332" y="174">- check show owner</text><text class="d-item" x="332" y="194">- save row: processing</text><text class="d-item" x="332" y="214">- sign an upload link</text><text class="d-item" x="332" y="234">- return the link</text></g>
+<path class="d-edge" style="--i:4" d="M320 240H300V750H320"/><path class="d-arrow" d="M314 744L322 750L314 756Z"/><text class="d-label" style="--i:4" x="288" y="500" text-anchor="end">1 save row</text>
+<path class="d-edge accent" style="--i:5" d="M70 500V56H550V340H600"/><path class="d-arrow accent" d="M594 334L602 340L594 346Z"/><text class="d-label" style="--i:5" x="310" y="78" text-anchor="middle">2 upload in parts</text>
+<path class="d-edge" style="--i:6" d="M30 500V26H675V100"/><path class="d-arrow" d="M24 492L30 500L36 492Z"/><path class="d-arrow" d="M669 92L675 100L681 92Z"/><text class="d-label" style="--i:6" x="350" y="12" text-anchor="middle">play audio, byte ranges</text>
+<g class="d-node gem" style="--i:7"><rect x="600" y="100" width="150" height="70"/><text class="d-text" x="675" y="128" text-anchor="middle">CDN</text><text class="d-sub" x="675" y="150" text-anchor="middle">near the listener</text></g>
+<path class="d-line" style="--i:7" d="M640 170V190"/>
+<g class="d-note" style="--i:7"><rect x="600" y="190" width="130" height="78"/><text class="d-note-t" x="612" y="210">cached audio</text><text class="d-mono" x="612" y="232">key = path</text><text class="d-mono" x="612" y="250">TTL 1 day</text></g>
+<path class="d-edge" style="--i:8" d="M742 170V320"/><path class="d-arrow" d="M736 312L742 320L748 312Z"/><text class="d-label" style="--i:8" x="732" y="298" text-anchor="end">on miss</text>
+<g class="d-node chest" style="--i:9"><rect x="600" y="320" width="150" height="70"/><text class="d-text" x="675" y="348" text-anchor="middle">Blob storage</text><text class="d-sub" x="675" y="370" text-anchor="middle">audio files</text></g>
+<path class="d-line" style="--i:9" d="M640 390V410"/>
+<g class="d-note" style="--i:9"><rect x="600" y="410" width="130" height="78"/><text class="d-note-t" x="612" y="430">audio files</text><text class="d-mono" x="612" y="452">raw/{id}</text><text class="d-mono" x="612" y="470">audio/{id}</text></g>
+<path class="d-edge" style="--i:10" d="M742 390V540"/><path class="d-arrow" d="M736 532L742 540L748 532Z"/><text class="d-label" style="--i:10" x="732" y="520" text-anchor="end">3 upload done</text>
+<g class="d-node furnace" style="--i:11"><rect x="600" y="540" width="150" height="70"/><text class="d-text" x="675" y="568" text-anchor="middle">Queue</text><text class="d-sub" x="675" y="590" text-anchor="middle">process jobs</text></g>
+<path class="d-line" style="--i:11" d="M640 610V630"/>
+<g class="d-note" style="--i:11"><rect x="600" y="630" width="130" height="60"/><text class="d-note-t" x="612" y="650">process job</text><text class="d-mono" x="612" y="672">episode_id</text></g>
+<path class="d-edge" style="--i:12" d="M600 575H500"/><path class="d-arrow" d="M506 569L498 575L506 581Z"/><text class="d-label" style="--i:12" x="550" y="563" text-anchor="middle">4 pull job</text>
+<g class="d-node furnace" style="--i:13"><rect x="320" y="460" width="180" height="160"/><text class="d-text" x="410" y="488" text-anchor="middle">Audio</text><text class="d-text" x="410" y="506" text-anchor="middle">workers</text><text class="d-item" x="332" y="534">- pull one job</text><text class="d-item" x="332" y="554">- make a small copy</text><text class="d-item" x="332" y="574">- save it in storage</text><text class="d-item" x="332" y="594">- mark published</text></g>
+<path class="d-edge" style="--i:14" d="M450 460V375H600"/><path class="d-arrow" d="M594 369L602 375L594 381Z"/><path class="d-arrow" d="M444 454L450 462L456 454Z"/><text class="d-label" style="--i:14" x="525" y="363" text-anchor="middle">5 read, save copy</text>
+<path class="d-edge" style="--i:15" d="M410 620V700"/><path class="d-arrow" d="M404 692L410 700L416 692Z"/><text class="d-label" style="--i:15" x="420" y="665">6 mark published</text>
+<g class="d-node chest" style="--i:16"><rect x="320" y="700" width="180" height="140"/><text class="d-text" x="410" y="728" text-anchor="middle">Database</text><text class="d-sub" x="410" y="748" text-anchor="middle">primary + replica</text><text class="d-item" x="332" y="776">- primary takes writes</text><text class="d-item" x="332" y="796">- replica serves reads</text><text class="d-item" x="332" y="816">- replica takes over</text></g>
+<path class="d-line" style="--i:16" d="M500 770H560"/>
+<g class="d-note" style="--i:16"><rect x="560" y="710" width="190" height="240"/><text class="d-note-t" x="572" y="730">shows</text><text class="d-mono" x="572" y="750">PK show_id</text><text class="d-mono" x="572" y="768">owner_id</text><text class="d-note-t" x="572" y="794">episodes</text><text class="d-mono" x="572" y="814">PK episode_id</text><text class="d-mono" x="572" y="832">show_id (index)</text><text class="d-mono" x="572" y="850">title, status</text><text class="d-mono" x="572" y="868">audio_key</text><text class="d-note-t" x="572" y="894">progress</text><text class="d-mono" x="572" y="914">PK user, episode</text><text class="d-mono" x="572" y="932">position_sec</text></g>
+<path class="d-edge" style="--i:17" d="M410 840V880"/><path class="d-arrow" d="M404 846L410 838L416 846Z"/><path class="d-arrow" d="M404 874L410 882L416 874Z"/><text class="d-label" style="--i:17" x="420" y="866">read, save</text>
+<path class="d-edge" style="--i:18" d="M195 975H320"/><path class="d-arrow" d="M314 969L322 975L314 981Z"/><path class="d-arrow" d="M201 969L193 975L201 981Z"/><text class="d-label" style="--i:18" x="257" y="900" text-anchor="middle">GET /episodes/</text><text class="d-label" style="--i:18" x="257" y="916" text-anchor="middle">{id}</text><text class="d-label" style="--i:18" x="257" y="940" text-anchor="middle">PUT /episodes/</text><text class="d-label" style="--i:18" x="257" y="956" text-anchor="middle">{id}/progress</text>
+<g class="d-node cmd" style="--i:19"><rect x="320" y="880" width="180" height="160"/><text class="d-text" x="410" y="908" text-anchor="middle">Playback</text><text class="d-text" x="410" y="926" text-anchor="middle">service</text><text class="d-item" x="332" y="954">- find the episode</text><text class="d-item" x="332" y="974">- get saved position</text><text class="d-item" x="332" y="994">- give the CDN link</text><text class="d-item" x="332" y="1014">- save new position</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 530H150V150H410V240H300V750H410"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M70 500V56H550V340H675"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.48;0.85;1" calcMode="linear" path="M90 530H150V975H410"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.48;0.49;0.84;0.85;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.48;0.85;1" calcMode="linear" path="M675 100V26H30V500"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.48;0.49;0.84;0.85;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = a new episode: the row is saved, the file goes straight to storage in parts, then a worker finishes it. Cyan = playing: the app returns a link, and the audio comes from the CDN.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Follow shows, and alert followers when an episode is published.</li>
+              <li>Move listening positions to a key-value store if saves outgrow one database.</li>
+              <li>Make lighter versions for slow connections.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-13-podcast-app-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>What if a creator uploads a file that is not audio?</dt><dd>The worker checks it, marks the episode "failed", and the creator is told.</dd></div>
+            <div><dt>What if a listener uses two phones?</dt><dd>The latest save wins, using updated_at. A small mismatch is acceptable here.</dd></div>
+            <div><dt>How do we pay less for audio traffic?</dt><dd>The CDN serves most plays without touching storage.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Sending audio through app servers, or storing it in the database. The database keeps only the path.</li>
+            <li>Saving the position every second.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>The database holds notes, storage holds the bytes, and the CDN delivers them.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>The traffic numbers and the 300 MB limit are assumptions. Skipping the worker step is also a valid simple answer.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://www.hellointerview.com/learn/system-design/problem-breakdowns/dropbox">Hello Interview, Dropbox breakdown (uploads and pre-signed URLs)</a>; <a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html">AWS docs, pre-signed URLs</a>; <a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Range_requests">MDN, HTTP range requests</a>. This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
+
     <article class="entry" id="2026-12-12-bike-sharing" data-topic="Bike sharing" data-domain="Geo &amp; location" data-date="2026-12-12" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
