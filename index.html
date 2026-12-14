@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-14-link-preview"><time datetime="2026-12-14">2026-12-14</time><span>Link preview: fetch once in the background, then serve from cache</span></a></li>
         <li><a href="#2026-12-13-podcast-app"><time datetime="2026-12-13">2026-12-13</time><span>Podcast app: upload straight to storage, play from a CDN</span></a></li>
         <li><a href="#2026-12-12-bike-sharing"><time datetime="2026-12-12">2026-12-12</time><span>Bike sharing: cache the map, let the database pick the rider</span></a></li>
         <li><a href="#2026-12-11-email-newsletter"><time datetime="2026-12-11">2026-12-11</time><span>Email newsletter: queue the batches, one row per email</span></a></li>
@@ -475,6 +476,256 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-14-link-preview" data-topic="Link preview" data-domain="Read-heavy lookup" data-date="2026-12-14" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Read-heavy lookup</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-14">14 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design a link preview service</h2>
+        <p class="lede">Paste a link into a chat and a small card appears with the page's title, a short description and a picture. Behind it, a server has to visit that page for you, and it must do so safely and only once.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-14-link-preview-sec-functional">Features</a>
+          <a href="#2026-12-14-link-preview-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-14-link-preview-sec-api">API</a>
+          <a href="#2026-12-14-link-preview-sec-hld">Design</a>
+          <a href="#2026-12-14-link-preview-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-14-link-preview-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">8 terms used below</span></summary>
+          <dl>
+            <div><dt>Open Graph tags</dt><dd>Small hints that a web page puts in its own header to say "my title is this, my picture is that". Most sites add them so their links look good when shared.</dd></div>
+            <div><dt>Queue</dt><dd>A waiting line of jobs. One part of the system adds jobs, and another part takes them off one at a time.</dd></div>
+            <div><dt>Worker</dt><dd>A program that takes jobs from a queue and does them in the background, so the user does not wait.</dd></div>
+            <div><dt>SSRF</dt><dd>An attack where someone gives our server a link that points at our own private machines, hoping the server will visit it for them.</dd></div>
+            <div><dt>Cache</dt><dd>A fast store that keeps recent answers in memory, so we skip the slower database.</dd></div>
+            <div><dt>CDN</dt><dd>A network of servers around the world that keep copies of popular files, so each user downloads from one nearby.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It serves reads, and takes over if the main one dies.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-14-link-preview-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>A user asks for the preview of a link: title, short description and a small picture.</li>
+            <li>If the card is not ready yet, the app can ask again for it.</li>
+            <li>If a page cannot be read, still show a plain card with the site name.</li>
+          </ul>
+          <p class="out">Out of scope: video players, pages behind a login, spam checks.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-14-link-preview-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Fast repeat views.</strong> A popular link is shown millions of times, so cards must come from our own store.</li>
+            <li><strong>Safe fetching.</strong> We visit addresses that strangers give us, so nobody may use us to reach our private machines.</li>
+            <li><strong>Slow sites never block users.</strong> Some pages never answer, so every request must return at once.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-14-link-preview-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/previews</code></div>
+              <p>Ask for a preview. Returns it if we have it, otherwise starts fetching and returns 202 Accepted. 400 if the link is not http or https.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "url": "https://example.com/post" }</pre></div>
+                <div><span class="io-l">Response 202 Accepted (or 200 OK when ready)</span><pre>{ "preview_id": "9f2c41ab07d3e6c1",
+  "status": "pending" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/previews/{preview_id}</code></div>
+              <p>Get the card. 202 while pending, 404 for an unknown id. An unreadable page is 200 with status "failed".</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "status": "ready",
+  "title": "How I learned SQL",
+  "description": "Notes from a year of…",
+  "image_url": "https://cdn…/9f2c41ab07d3e6c1" }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-14-link-preview-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 50 million card views a day (about 600 a second) and 1 million new links a day (about 12 a second). App servers keep no data and sit behind a load balancer. The preview id is a hash of the cleaned-up link, so the same link always gets the same row.</p>
+            <h4>1. Ask for a preview</h4>
+            <p>The app server hashes the link and looks for a row. If it is ready, it is returned. If not, the server inserts a "pending" row and puts a fetch job on a <dfn class="term" title="A waiting line of jobs. One part of the system adds jobs, and another part takes them off one at a time.">queue</dfn>, then answers 202 straight away. A second insert for the same link fails on the primary key, so only one job exists per link.</p>
+            <h4>2. Fetch the page</h4>
+            <p>A <dfn class="term" title="A program that takes jobs from a queue and does them in the background, so the user does not wait.">worker</dfn> takes the job and downloads the page. It reads the title, description and picture from its <dfn class="term" title="Small hints that a web page puts in its own header to say 'my title is this, my picture is that'. Most sites add them so their links look good when shared.">Open Graph tags</dfn>. It saves the row as "ready", or as "failed" with just the site name.</p>
+            <h4>3. Show the card</h4>
+            <p>The app calls GET until the status is no longer pending.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: previews</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>url_hash</td><td>text</td><td>primary key: hash of the cleaned link. This is the preview id.</td></tr>
+                  <tr><td>url, title, description</td><td>text</td><td>what the card shows</td></tr>
+                  <tr><td>image_key, status, fetched_at</td><td>mixed</td><td>thumbnail path, pending / ready / failed, and when we last visited</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple link preview design. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 560" role="img" aria-labelledby="2026-12-14-link-preview-d1-t 2026-12-14-link-preview-d1-d">
+                <title id="2026-12-14-link-preview-d1-t">Simple link preview design</title>
+                <desc id="2026-12-14-link-preview-d1-d">A client calls one app server, which reads and writes rows in a database and puts fetch jobs on a queue. A worker pulls each job, downloads the page from the website, and saves the finished row in the database. Signs show what the database and the queue hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="130" width="80" height="60"/><text class="d-text" x="50" y="166" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 160H200"/><path class="d-arrow" d="M194 154L202 160L194 166Z"/><path class="d-arrow" d="M96 154L88 160L96 166Z"/><text class="d-label" style="--i:1" x="145" y="148" text-anchor="middle">POST, GET</text>
+<g class="d-node cmd" style="--i:2"><rect x="200" y="100" width="200" height="150"/><text class="d-text" x="300" y="130" text-anchor="middle">App server</text><text class="d-item" x="212" y="158">- hash the link</text><text class="d-item" x="212" y="178">- look in the table</text><text class="d-item" x="212" y="198">- queue a fetch job</text><text class="d-item" x="212" y="218">- send back the card</text></g>
+<path class="d-edge" style="--i:3" d="M400 160H560"/><path class="d-arrow" d="M554 154L562 160L554 166Z"/><path class="d-arrow" d="M406 154L398 160L406 166Z"/><text class="d-label" style="--i:3" x="480" y="148" text-anchor="middle">read, write rows</text>
+<g class="d-node chest" style="--i:4"><rect x="560" y="130" width="190" height="60"/><text class="d-text" x="655" y="166" text-anchor="middle">Database</text></g>
+<path class="d-line" style="--i:4" d="M655 110V130"/>
+<g class="d-note" style="--i:4"><rect x="560" y="20" width="190" height="90"/><text class="d-note-t" x="572" y="40">previews table</text><text class="d-mono" x="572" y="62">url_hash  PK</text><text class="d-mono" x="572" y="80">title, description</text><text class="d-mono" x="572" y="98">image_key, status</text></g>
+<path class="d-edge" style="--i:5" d="M300 250V310"/><path class="d-arrow" d="M294 302L300 310L306 302Z"/><text class="d-label" style="--i:5" x="312" y="284">fetch job</text>
+<g class="d-node furnace" style="--i:6"><rect x="200" y="310" width="160" height="70"/><text class="d-text" x="280" y="338" text-anchor="middle">Queue</text><text class="d-sub" x="280" y="360" text-anchor="middle">fetch jobs</text></g>
+<path class="d-line" style="--i:6" d="M280 380V400"/>
+<g class="d-note" style="--i:6"><rect x="200" y="400" width="190" height="60"/><text class="d-note-t" x="212" y="420">fetch job</text><text class="d-mono" x="212" y="442">url_hash, url</text></g>
+<path class="d-edge" style="--i:7" d="M360 345H560"/><path class="d-arrow" d="M554 339L562 345L554 351Z"/><text class="d-label" style="--i:7" x="460" y="333" text-anchor="middle">pull job</text>
+<g class="d-node furnace" style="--i:8"><rect x="560" y="270" width="190" height="150"/><text class="d-text" x="655" y="298" text-anchor="middle">Fetch</text><text class="d-text" x="655" y="316" text-anchor="middle">workers</text><text class="d-item" x="572" y="344">- check the link</text><text class="d-item" x="572" y="364">- download the page</text><text class="d-item" x="572" y="384">- read title, image</text><text class="d-item" x="572" y="404">- save the row</text></g>
+<path class="d-edge" style="--i:9" d="M655 270V190"/><path class="d-arrow" d="M649 198L655 190L661 198Z"/><text class="d-label" style="--i:9" x="665" y="236">save row</text>
+<path class="d-edge" style="--i:10" d="M655 420V470"/><path class="d-arrow" d="M649 462L655 470L661 462Z"/><path class="d-arrow" d="M649 428L655 420L661 428Z"/><text class="d-label" style="--i:10" x="667" y="452">GET page</text>
+<g class="d-node" style="--i:11"><rect x="560" y="470" width="190" height="60"/><text class="d-text" x="655" y="506" text-anchor="middle">Website</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.6;1" calcMode="linear" path="M90 160H300V345H655V190"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.58;.6;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = a new link: it is queued, a worker fetches the page, and the finished row is saved. No cache or thumbnails yet.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why not fetch the page while the user waits?</strong> Websites can be slow, down or hostile. A background visit keeps our request fast.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-14-link-preview-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we keep repeat views fast?</h4>
+            <p>One popular link may be shown millions of times.</p>
+            <ol class="options">
+              <li><strong>Visit the page on every view.</strong> Always fresh, but slow, and it hammers the other site.</li>
+              <li><strong>Save the card in the database.</strong> Visit once, then read a row. Good, but every view is a database read.</li>
+              <li class="pick"><strong>Database plus a cache in front.</strong><span class="pick-tag">Pick</span> Hot cards come from memory.</li>
+            </ol>
+            <p>The read service checks the <dfn class="term" title="A fast store that keeps recent answers in memory, so we skip the slower database.">cache</dfn> first. The key is the url_hash and the value is the card, with a TTL of one hour. On a miss it reads the replica and fills the cache. Only ready cards are cached, and entries just expire: an hour of staleness is fine here. Thumbnails are copies we made, kept in blob storage and served through a <dfn class="term" title="A network of servers around the world that keep copies of popular files, so each user downloads from one nearby.">CDN</dfn>. Cards older than 7 days (an assumption) are re-fetched in the background. If the cache goes down, reads fall back to the replica.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we fetch pages safely?</h4>
+            <p>A link like http://10.0.0.5/admin tries to make our server visit a private machine. That is <dfn class="term" title="An attack where someone gives our server a link that points at our own private machines, hoping the server will visit it for them.">SSRF</dfn>.</p>
+            <ol class="options">
+              <li><strong>Fetch from the app servers.</strong> Simple, but they sit next to private machines.</li>
+              <li><strong>Check the link, then fetch from the workers.</strong> Blocks obvious bad links, but a check alone can be tricked.</li>
+              <li class="pick"><strong>Check, and fetch from a locked-down network.</strong><span class="pick-tag">Pick</span> Even a missed check cannot reach anything private.</li>
+            </ol>
+            <p>Workers accept only http(s) on ports 80 and 443, refuse private addresses, and re-check after each redirect (at most 3). They stop after 3 seconds or 1 MB. The locked-down network is the real safety net.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added a cache, a CDN and safe workers. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> routes by path. Card views vastly outnumber new links, so the read service is run and scaled on its own. The database has a <dfn class="term" title="A live copy of a database on another machine. It serves reads, and takes over if the main one dies.">replica</dfn>. If the queue is down, a periodic check re-queues rows stuck on "pending".</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-14-link-preview-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final link preview system. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 1140" role="img" aria-labelledby="2026-12-14-link-preview-d2-t 2026-12-14-link-preview-d2-d">
+                <title id="2026-12-14-link-preview-d2-t">Final link preview system</title>
+                <desc id="2026-12-14-link-preview-d2-d">A client goes through an API gateway. POST previews goes to the submit service, which checks and saves a pending row in the database and puts a fetch job on the queue. Fetch workers pull the job, download the page from the website, save a thumbnail to blob storage and save the finished row in the database. GET previews goes to the read service, which checks the cache first and on a miss reads the database replica. The client loads thumbnails from the CDN, which fetches from blob storage on a miss. Signs show what the queue, database, cache, storage and CDN hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="500" width="80" height="60"/><text class="d-text" x="50" y="536" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 530H105"/><path class="d-arrow" d="M99 524L107 530L99 536Z"/><path class="d-arrow" d="M96 524L88 530L96 536Z"/>
+<g class="d-node" style="--i:1"><rect x="105" y="100" width="90" height="1000"/><text class="d-text" x="150" y="565" text-anchor="middle">API</text><text class="d-text" x="150" y="583" text-anchor="middle">gateway</text><text class="d-item" x="113" y="611">- one door</text><text class="d-item" x="113" y="631">- by path</text></g>
+<path class="d-edge" style="--i:2" d="M195 150H320"/><path class="d-arrow" d="M314 144L322 150L314 156Z"/><path class="d-arrow" d="M201 144L193 150L201 156Z"/><text class="d-label" style="--i:2" x="257" y="138" text-anchor="middle">POST /previews</text>
+<g class="d-node cmd" style="--i:3"><rect x="320" y="100" width="180" height="160"/><text class="d-text" x="410" y="128" text-anchor="middle">Submit</text><text class="d-text" x="410" y="146" text-anchor="middle">service</text><text class="d-item" x="332" y="174">- hash the link</text><text class="d-item" x="332" y="194">- look for the row</text><text class="d-item" x="332" y="214">- save row: pending</text><text class="d-item" x="332" y="234">- queue a fetch job</text></g>
+<path class="d-edge" style="--i:4" d="M320 240H300V750H320"/><path class="d-arrow" d="M314 744L322 750L314 756Z"/><path class="d-arrow" d="M326 234L318 240L326 246Z"/><text class="d-label" style="--i:4" x="288" y="490" text-anchor="end">1 check,</text><text class="d-label" style="--i:4" x="288" y="506" text-anchor="end">save row</text>
+<path class="d-edge" style="--i:5" d="M410 260V310"/><path class="d-arrow" d="M404 302L410 310L416 302Z"/><text class="d-label" style="--i:5" x="420" y="290">2 fetch job</text>
+<g class="d-node furnace" style="--i:6"><rect x="320" y="310" width="180" height="70"/><text class="d-text" x="410" y="338" text-anchor="middle">Queue</text><text class="d-sub" x="410" y="360" text-anchor="middle">fetch jobs</text></g>
+<path class="d-line" style="--i:6" d="M500 345H550"/>
+<g class="d-note" style="--i:6"><rect x="550" y="310" width="175" height="78"/><text class="d-note-t" x="562" y="330">fetch job</text><text class="d-mono" x="562" y="352">url_hash</text><text class="d-mono" x="562" y="370">url</text></g>
+<path class="d-edge" style="--i:7" d="M410 380V430"/><path class="d-arrow" d="M404 422L410 430L416 422Z"/><text class="d-label" style="--i:7" x="420" y="412">3 pull job</text>
+<g class="d-node furnace" style="--i:8"><rect x="320" y="430" width="180" height="210"/><text class="d-text" x="410" y="458" text-anchor="middle">Fetch</text><text class="d-text" x="410" y="476" text-anchor="middle">workers</text><text class="d-item" x="332" y="504">- pull one job</text><text class="d-item" x="332" y="524">- check link is safe</text><text class="d-item" x="332" y="544">- download the page</text><text class="d-item" x="332" y="564">- read title, image</text><text class="d-item" x="332" y="584">- make a thumbnail</text><text class="d-item" x="332" y="604">- save the row</text></g>
+<path class="d-edge" style="--i:9" d="M500 460H600"/><path class="d-arrow" d="M594 454L602 460L594 466Z"/><path class="d-arrow" d="M506 454L498 460L506 466Z"/><text class="d-label" style="--i:9" x="550" y="448" text-anchor="middle">4 GET page</text>
+<g class="d-node" style="--i:10"><rect x="600" y="430" width="130" height="60"/><text class="d-text" x="665" y="466" text-anchor="middle">Website</text></g>
+<path class="d-edge" style="--i:11" d="M500 565H600"/><path class="d-arrow" d="M594 559L602 565L594 571Z"/><text class="d-label" style="--i:11" x="550" y="553" text-anchor="middle">5 thumbnail</text>
+<g class="d-node chest" style="--i:12"><rect x="600" y="530" width="150" height="70"/><text class="d-text" x="675" y="558" text-anchor="middle">Blob storage</text><text class="d-sub" x="675" y="580" text-anchor="middle">thumbnails</text></g>
+<path class="d-line" style="--i:12" d="M640 600V620"/>
+<g class="d-note" style="--i:12"><rect x="600" y="620" width="130" height="78"/><text class="d-note-t" x="612" y="640">thumbnails</text><text class="d-mono" x="612" y="662">thumbs/{hash}</text><text class="d-mono" x="612" y="680">300 px wide</text></g>
+<path class="d-edge" style="--i:13" d="M742 170V530"/><path class="d-arrow" d="M736 522L742 530L748 522Z"/><path class="d-arrow" d="M736 178L742 170L748 178Z"/><text class="d-label" style="--i:13" x="732" y="290" text-anchor="end">on miss</text>
+<path class="d-edge" style="--i:14" d="M30 500V26H675V100"/><path class="d-arrow" d="M669 92L675 100L681 92Z"/><path class="d-arrow" d="M24 492L30 500L36 492Z"/><text class="d-label" style="--i:14" x="350" y="12" text-anchor="middle">load thumbnails</text>
+<g class="d-node gem" style="--i:15"><rect x="600" y="100" width="150" height="70"/><text class="d-text" x="675" y="128" text-anchor="middle">CDN</text><text class="d-sub" x="675" y="150" text-anchor="middle">near the user</text></g>
+<path class="d-line" style="--i:15" d="M640 170V190"/>
+<g class="d-note" style="--i:15"><rect x="600" y="190" width="130" height="78"/><text class="d-note-t" x="612" y="210">cached images</text><text class="d-mono" x="612" y="232">key = path</text><text class="d-mono" x="612" y="250">TTL 1 day</text></g>
+<path class="d-edge" style="--i:16" d="M410 640V700"/><path class="d-arrow" d="M404 692L410 700L416 692Z"/><text class="d-label" style="--i:16" x="420" y="675">6 save row</text>
+<g class="d-node chest" style="--i:17"><rect x="320" y="700" width="180" height="140"/><text class="d-text" x="410" y="728" text-anchor="middle">Database</text><text class="d-sub" x="410" y="748" text-anchor="middle">primary + replica</text><text class="d-item" x="332" y="776">- primary takes writes</text><text class="d-item" x="332" y="796">- replica serves reads</text><text class="d-item" x="332" y="816">- replica takes over</text></g>
+<path class="d-line" style="--i:17" d="M500 770H560"/>
+<g class="d-note" style="--i:17"><rect x="560" y="720" width="190" height="150"/><text class="d-note-t" x="572" y="740">previews</text><text class="d-mono" x="572" y="760">PK url_hash</text><text class="d-mono" x="572" y="778">url</text><text class="d-mono" x="572" y="796">title, description</text><text class="d-mono" x="572" y="814">image_key</text><text class="d-mono" x="572" y="832">status</text><text class="d-mono" x="572" y="850">fetched_at</text></g>
+<path class="d-edge" style="--i:18" d="M410 840V900"/><path class="d-arrow" d="M404 906L410 898L416 906Z"/><path class="d-arrow" d="M404 834L410 842L416 834Z"/><text class="d-label" style="--i:18" x="420" y="875">on miss</text>
+<path class="d-edge accent" style="--i:19" d="M195 975H320"/><path class="d-arrow accent" d="M314 969L322 975L314 981Z"/><path class="d-arrow accent" d="M201 969L193 975L201 981Z"/><text class="d-label" style="--i:19" x="257" y="944" text-anchor="middle">GET /previews/</text><text class="d-label" style="--i:19" x="257" y="960" text-anchor="middle">{id}</text>
+<g class="d-node cmd" style="--i:20"><rect x="320" y="900" width="180" height="160"/><text class="d-text" x="410" y="928" text-anchor="middle">Read</text><text class="d-text" x="410" y="946" text-anchor="middle">service</text><text class="d-item" x="332" y="974">- check the cache</text><text class="d-item" x="332" y="994">- else ask replica</text><text class="d-item" x="332" y="1014">- fill the cache</text><text class="d-item" x="332" y="1034">- return the card</text></g>
+<path class="d-edge accent" style="--i:21" d="M500 975H600"/><path class="d-arrow accent" d="M594 969L602 975L594 981Z"/><path class="d-arrow accent" d="M506 969L498 975L506 981Z"/><text class="d-label" style="--i:21" x="550" y="963" text-anchor="middle">check first</text>
+<g class="d-node gem" style="--i:22"><rect x="600" y="940" width="150" height="70"/><text class="d-text" x="675" y="968" text-anchor="middle">Cache</text><text class="d-sub" x="675" y="990" text-anchor="middle">hot cards</text></g>
+<path class="d-line" style="--i:22" d="M640 1010V1030"/>
+<g class="d-note" style="--i:22"><rect x="600" y="1030" width="130" height="78"/><text class="d-note-t" x="612" y="1050">cached cards</text><text class="d-mono" x="612" y="1072">key = url_hash</text><text class="d-mono" x="612" y="1090">TTL 1 hour</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 530H150V150H410V700"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.48;0.85;1" calcMode="linear" path="M90 530H150V975H600"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.48;0.49;0.84;0.85;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.48;0.85;1" calcMode="linear" path="M675 100V26H30V500"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.48;0.49;0.84;0.85;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = a new link: a pending row is saved, a job is queued, and a worker fetches the page and finishes the row. Cyan = viewing a card: the cache is checked first, and the thumbnail comes from the CDN.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Respect each site's robots.txt and limit how often we visit one site.</li>
+              <li>Show video and tweet-style embeds for sites that support them.</li>
+              <li>Split the database by url_hash if one machine ever fills up.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-14-link-preview-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>What if a million people share the same link at once?</dt><dd>One url_hash: the first insert wins, so one job runs. The rest read the cache.</dd></div>
+            <div><dt>What if the page has no Open Graph tags?</dt><dd>Use its title tag, and if that is missing, show the site name.</dd></div>
+            <div><dt>What if a page changes after we saved it?</dt><dd>Show the old card; re-fetch after 7 days.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Fetching the page inside the user's request.</li>
+            <li>Visiting any link without checking it, which lets users reach private machines.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Say "SSRF" whenever a server fetches a user's link.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>The traffic numbers, the 1-hour cache and the 7-day refresh are assumptions.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://ogp.me/">The Open Graph protocol</a>; <a href="https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html">OWASP, SSRF prevention cheat sheet</a>. This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
+
     <article class="entry" id="2026-12-13-podcast-app" data-topic="Podcast app" data-domain="Media &amp; files" data-date="2026-12-13" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
