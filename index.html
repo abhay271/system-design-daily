@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-15-job-search"><time datetime="2026-12-15">2026-12-15</time><span>Job board search: a separate search index, kept fresh by a queue</span></a></li>
         <li><a href="#2026-12-14-link-preview"><time datetime="2026-12-14">2026-12-14</time><span>Link preview: fetch once in the background, then serve from cache</span></a></li>
         <li><a href="#2026-12-13-podcast-app"><time datetime="2026-12-13">2026-12-13</time><span>Podcast app: upload straight to storage, play from a CDN</span></a></li>
         <li><a href="#2026-12-12-bike-sharing"><time datetime="2026-12-12">2026-12-12</time><span>Bike sharing: cache the map, let the database pick the rider</span></a></li>
@@ -476,6 +477,264 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-15-job-search" data-topic="Job board search" data-domain="Search" data-date="2026-12-15" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Search</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-15">15 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design a job board search</h2>
+        <p class="lede">Type "python developer bangalore" into a job site and a page of matching jobs appears in a blink. Behind it, the site must find a few matches among millions of jobs, and show new posts soon after employers publish them.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-15-job-search-sec-functional">Features</a>
+          <a href="#2026-12-15-job-search-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-15-job-search-sec-api">API</a>
+          <a href="#2026-12-15-job-search-sec-hld">Design</a>
+          <a href="#2026-12-15-job-search-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-15-job-search-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">7 terms used below</span></summary>
+          <dl>
+            <div><dt>Cursor</dt><dd>A bookmark the server hands back with one page of results. The client sends it to get the next page.</dd></div>
+            <div><dt>Queue</dt><dd>A waiting line of messages. One part of the system adds them, and another part takes them off one at a time.</dd></div>
+            <div><dt>Worker</dt><dd>A program that takes messages from a queue and does the work in the background, so the user does not wait.</dd></div>
+            <div><dt>Search index</dt><dd>A copy of our data shaped for searching. For each word it keeps the list of jobs that contain it, like the index at the back of a textbook.</dd></div>
+            <div><dt>Idempotent</dt><dd>Safe to repeat. Doing it twice leaves the same result as doing it once.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It serves reads, and takes over if the main one dies.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-15-job-search-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Search jobs by words, optionally narrowed to a location.</li>
+            <li>Employers post a job, and it becomes searchable soon after.</li>
+            <li>Open one job to read its full details.</li>
+          </ul>
+          <p class="out">Out of scope: applying, email alerts, personalised ranking.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-15-job-search-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Fast search.</strong> Every search looks across millions of jobs, and visitors leave slow pages.</li>
+            <li><strong>New posts appear quickly.</strong> Job seekers want fresh openings. Within a minute is fine, instant is not needed.</li>
+            <li><strong>Never lose a job.</strong> The saved job is the truth. The search copy can always be rebuilt from it.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-15-job-search-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/jobs</code></div>
+              <p>Post a job. The employer comes from the auth token. 400 if a required field is missing.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "title": "Backend intern",
+  "company": "Acme",
+  "location": "Bengaluru",
+  "description": "…" }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "job_id": "j_81f3c2",
+  "status": "open" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/jobs?q=python&amp;location=Bengaluru&amp;cursor=…</code></div>
+              <p>Search. Returns 20 results and a <dfn class="term" title="A bookmark the server hands back with one page of results. The client sends it to get the next page.">cursor</dfn> for the next page. 400 if q is empty.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "jobs": [ { "job_id": "j_81f3c2",
+    "title": "Backend intern",
+    "company": "Acme",
+    "location": "Bengaluru" } ],
+  "next_cursor": "c_9ab2" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/jobs/{job_id}</code></div>
+              <p>Get one job in full. 404 Not Found for an unknown id.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "job_id": "j_81f3c2",
+  "title": "Backend intern",
+  "description": "…",
+  "status": "open" }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-15-job-search-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 5 million open jobs, 2 million searches a day (about 25 a second, maybe 250 at the busiest time) and 50,000 new posts a day (under 1 a second). One database handles those writes easily, so the hard part is searching. App servers keep no data and sit behind a load balancer.</p>
+            <h4>1. Post a job</h4>
+            <p>The app server makes a random unique <code>job_id</code> (a UUID, so no central counter is needed), saves a row with status "open" and answers 201. It then puts a "job changed" message on a <dfn class="term" title="A waiting line of messages. One part of the system adds them, and another part takes them off one at a time.">queue</dfn>.</p>
+            <h4>2. Search for jobs</h4>
+            <p>A query like <code>LIKE '%python%'</code> reads all 5 million rows on every search. So we keep a second copy built for searching: a <dfn class="term" title="A copy of our data shaped for searching. For each word it keeps the list of jobs that contain it, like the index at the back of a textbook.">search index</dfn>. A search looks up each word, keeps the jobs that appear in every list, and applies the location filter. A <dfn class="term" title="A program that takes messages from a queue and does the work in the background, so the user does not wait.">worker</dfn> fills the index from the queue.</p>
+            <h4>3. Open a job</h4>
+            <p>Read the row by its primary key.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: jobs</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>job_id</td><td>text</td><td>primary key: random unique id</td></tr>
+                  <tr><td>employer_id, title, company, description</td><td>text</td><td>what the job says</td></tr>
+                  <tr><td>location, status, posted_at</td><td>mixed</td><td>status is open or closed</td></tr>
+                  <tr><td>updated_at</td><td>timestamp</td><td>index on it, to find recent changes</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple job search design. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 660" role="img" aria-labelledby="2026-12-15-job-search-d1-t 2026-12-15-job-search-d1-d">
+                <title id="2026-12-15-job-search-d1-t">Simple job search design</title>
+                <desc id="2026-12-15-job-search-d1-d">A client calls one app server, which saves and reads job rows in a database, asks the search index for matches, and puts job-changed messages on a queue. An indexer worker pulls each message and writes the job into the search index. Signs show what the database, queue and index hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="110" width="80" height="60"/><text class="d-text" x="50" y="146" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 140H200"/><path class="d-arrow" d="M194 134L202 140L194 146Z"/><path class="d-arrow" d="M96 134L88 140L96 146Z"/><text class="d-label" style="--i:1" x="145" y="128" text-anchor="middle">POST, GET</text>
+<g class="d-node cmd" style="--i:2"><rect x="200" y="100" width="200" height="150"/><text class="d-text" x="300" y="130" text-anchor="middle">App server</text><text class="d-item" x="212" y="158">- save new jobs</text><text class="d-item" x="212" y="178">- queue a change</text><text class="d-item" x="212" y="198">- ask the index</text><text class="d-item" x="212" y="218">- return results</text></g>
+<path class="d-edge" style="--i:3" d="M400 160H560"/><path class="d-arrow" d="M554 154L562 160L554 166Z"/><path class="d-arrow" d="M406 154L398 160L406 166Z"/><text class="d-label" style="--i:3" x="480" y="148" text-anchor="middle">save, read job</text>
+<g class="d-node chest" style="--i:4"><rect x="560" y="130" width="190" height="60"/><text class="d-text" x="655" y="166" text-anchor="middle">Database</text></g>
+<path class="d-line" style="--i:4" d="M655 110V130"/>
+<g class="d-note" style="--i:4"><rect x="560" y="20" width="190" height="90"/><text class="d-note-t" x="572" y="40">jobs table</text><text class="d-mono" x="572" y="62">job_id  PK</text><text class="d-mono" x="572" y="80">title, company</text><text class="d-mono" x="572" y="98">location, status</text></g>
+<path class="d-edge" style="--i:5" d="M300 250V310"/><path class="d-arrow" d="M294 302L300 310L306 302Z"/><text class="d-label" style="--i:5" x="312" y="285">job changed</text>
+<g class="d-node furnace" style="--i:6"><rect x="200" y="310" width="160" height="70"/><text class="d-text" x="280" y="338" text-anchor="middle">Queue</text><text class="d-sub" x="280" y="360" text-anchor="middle">change messages</text></g>
+<path class="d-line" style="--i:6" d="M180 345H200"/>
+<g class="d-note" style="--i:6"><rect x="10" y="315" width="170" height="60"/><text class="d-note-t" x="22" y="335">message</text><text class="d-mono" x="22" y="357">job_id</text></g>
+<path class="d-edge" style="--i:7" d="M280 380V430"/><path class="d-arrow" d="M274 422L280 430L286 422Z"/><text class="d-label" style="--i:7" x="292" y="412">pull message</text>
+<g class="d-node furnace" style="--i:8"><rect x="200" y="430" width="200" height="110"/><text class="d-text" x="300" y="458" text-anchor="middle">Indexer</text><text class="d-item" x="212" y="484">- pull one message</text><text class="d-item" x="212" y="504">- build the entry</text><text class="d-item" x="212" y="524">- write it to index</text></g>
+<path class="d-edge" style="--i:9" d="M400 215H530V420H560"/><path class="d-arrow" d="M554 414L562 420L554 426Z"/><path class="d-arrow" d="M406 209L398 215L406 221Z"/><text class="d-label" style="--i:9" x="520" y="330" text-anchor="end">search</text>
+<path class="d-edge" style="--i:10" d="M400 480H560"/><path class="d-arrow" d="M554 474L562 480L554 486Z"/><text class="d-label" style="--i:10" x="480" y="468" text-anchor="middle">write entry</text>
+<g class="d-node chest" style="--i:11"><rect x="560" y="380" width="190" height="140"/><text class="d-text" x="655" y="408" text-anchor="middle">Search</text><text class="d-text" x="655" y="426" text-anchor="middle">index</text><text class="d-item" x="572" y="454">- word -> job ids</text><text class="d-item" x="572" y="474">- job card fields</text><text class="d-item" x="572" y="494">- filter fields</text></g>
+<path class="d-line" style="--i:11" d="M655 520V540"/>
+<g class="d-note" style="--i:11"><rect x="560" y="540" width="190" height="90"/><text class="d-note-t" x="572" y="560">index entry</text><text class="d-mono" x="572" y="582">job_id  key</text><text class="d-mono" x="572" y="600">title, company</text><text class="d-mono" x="572" y="618">location, status</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.6;1" calcMode="linear" path="M90 140H300V480H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.58;.6;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = a new job: the row is saved, a message is queued, and the indexer writes it into the search index. A search asks the index directly.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why a second copy instead of searching the database?</strong> A search index is built for word lookups, ranking and filters. It also keeps search traffic off the database.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-15-job-search-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we keep search fast?</h4>
+            <p>Every search must look across millions of jobs.</p>
+            <ol class="options">
+              <li><strong>Scan the table with LIKE.</strong> Simple, but it reads every row and slows down as the table grows.</li>
+              <li><strong>Full-text index inside the database.</strong> Built in and fine for a small site, but searches compete with writes on one machine.</li>
+              <li class="pick"><strong>A separate search index.</strong><span class="pick-tag">Pick</span> Built for word lookups.</li>
+            </ol>
+            <p>Each index entry holds the job_id plus the card fields (title, company, location, posted date), so a results page needs no database trip. Title matches count more than description matches. Location and status are exact-value filters, so closed jobs never appear. Results go by best match, then newest. The cursor remembers the last result's position, not a page number, so new posts do not shift later pages.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do new jobs reach the index?</h4>
+            <p>The table and the index are two copies, and they must not drift apart.</p>
+            <ol class="options">
+              <li><strong>Write both in the same request.</strong> Fresh at once, but if one write fails they disagree.</li>
+              <li><strong>Rebuild the index every night.</strong> New jobs wait hours.</li>
+              <li class="pick"><strong>Queue plus indexer workers.</strong><span class="pick-tag">Pick</span> Posting stays fast; the index catches up in seconds.</li>
+            </ol>
+            <p>The post service saves the row, then queues a message holding only the job_id. A worker reads the latest row and writes it to the index, or removes it if the job is closed. Because the worker copies whatever the row says now, repeated or late messages are <dfn class="term" title="Safe to repeat. Doing it twice leaves the same result as doing it once.">idempotent</dfn>. If the queue is down, the row is already saved, and a periodic job re-sends every job whose updated_at is recent. A lost index is rebuilt from the table.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added the search index, the queue and the indexer workers. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> routes by path. Searches vastly outnumber posts, so the search service is run and scaled on its own. The database has a <dfn class="term" title="A live copy of a database on another machine. It serves reads, and takes over if the main one dies.">replica</dfn>, which the detail service reads. If the index is down, search fails but posting and opening a job still work.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-15-job-search-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final job search system. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 1060" role="img" aria-labelledby="2026-12-15-job-search-d2-t 2026-12-15-job-search-d2-d">
+                <title id="2026-12-15-job-search-d2-t">Final job search system</title>
+                <desc id="2026-12-15-job-search-d2-d">A client goes through an API gateway. POST jobs goes to the post service, which saves a row in the database and puts a job-changed message on the queue. Indexer workers pull each message, read the latest row from the database and write the entry into the search index. GET jobs with a query goes to the search service, which looks words up in the search index. GET jobs by id goes to the detail service, which reads the database replica. Signs show what the queue, database and index hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="500" width="80" height="60"/><text class="d-text" x="50" y="536" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 530H105"/><path class="d-arrow" d="M99 524L107 530L99 536Z"/><path class="d-arrow" d="M96 524L88 530L96 536Z"/>
+<g class="d-node" style="--i:1"><rect x="105" y="60" width="90" height="970"/><text class="d-text" x="150" y="565" text-anchor="middle">API</text><text class="d-text" x="150" y="583" text-anchor="middle">gateway</text><text class="d-item" x="113" y="611">- one door</text><text class="d-item" x="113" y="631">- by path</text></g>
+<path class="d-edge accent" style="--i:2" d="M195 150H320"/><path class="d-arrow accent" d="M314 144L322 150L314 156Z"/><path class="d-arrow accent" d="M201 144L193 150L201 156Z"/><text class="d-label" style="--i:2" x="257" y="138" text-anchor="middle">GET /jobs/{id}</text>
+<g class="d-node cmd" style="--i:3"><rect x="320" y="100" width="180" height="140"/><text class="d-text" x="410" y="128" text-anchor="middle">Detail</text><text class="d-text" x="410" y="146" text-anchor="middle">service</text><text class="d-item" x="332" y="174">- look up the job_id</text><text class="d-item" x="332" y="194">- read from replica</text><text class="d-item" x="332" y="214">- return the job</text></g>
+<path class="d-edge accent" style="--i:4" d="M500 150H600"/><path class="d-arrow accent" d="M594 144L602 150L594 156Z"/><path class="d-arrow accent" d="M506 144L498 150L506 156Z"/><text class="d-label" style="--i:4" x="550" y="138" text-anchor="middle">read job</text>
+<g class="d-node chest" style="--i:5"><rect x="600" y="100" width="150" height="320"/><text class="d-text" x="675" y="128" text-anchor="middle">Database</text><text class="d-sub" x="675" y="148" text-anchor="middle">primary + replica</text><text class="d-item" x="612" y="176">- primary: writes</text><text class="d-item" x="612" y="196">- replica: reads</text><text class="d-item" x="612" y="216">- replica: backup</text><text class="d-item" x="612" y="236">- takes over if</text><text class="d-item" x="612" y="256">  primary dies</text></g>
+<path class="d-line" style="--i:5" d="M675 420V440"/>
+<g class="d-note" style="--i:5"><rect x="600" y="440" width="150" height="126"/><text class="d-note-t" x="612" y="460">jobs table</text><text class="d-mono" x="612" y="482">job_id  PK</text><text class="d-mono" x="612" y="500">title, company</text><text class="d-mono" x="612" y="518">location</text><text class="d-mono" x="612" y="536">status</text><text class="d-mono" x="612" y="554">updated_at</text></g>
+<path class="d-edge" style="--i:6" d="M195 340H320"/><path class="d-arrow" d="M314 334L322 340L314 346Z"/><path class="d-arrow" d="M201 334L193 340L201 346Z"/><text class="d-label" style="--i:6" x="257" y="328" text-anchor="middle">POST /jobs</text>
+<g class="d-node cmd" style="--i:7"><rect x="320" y="290" width="180" height="160"/><text class="d-text" x="410" y="318" text-anchor="middle">Post</text><text class="d-text" x="410" y="336" text-anchor="middle">service</text><text class="d-item" x="332" y="364">- check the fields</text><text class="d-item" x="332" y="384">- make a job_id</text><text class="d-item" x="332" y="404">- save row: open</text><text class="d-item" x="332" y="424">- queue a message</text></g>
+<path class="d-edge" style="--i:8" d="M500 340H600"/><path class="d-arrow" d="M594 334L602 340L594 346Z"/><text class="d-label" style="--i:8" x="550" y="328" text-anchor="middle">1 save row</text>
+<path class="d-edge" style="--i:9" d="M410 450V500"/><path class="d-arrow" d="M404 492L410 500L416 492Z"/><text class="d-label" style="--i:9" x="420" y="482">2 job changed</text>
+<g class="d-node furnace" style="--i:10"><rect x="320" y="500" width="180" height="70"/><text class="d-text" x="410" y="528" text-anchor="middle">Queue</text><text class="d-sub" x="410" y="550" text-anchor="middle">change messages</text></g>
+<path class="d-line" style="--i:10" d="M305 535H320"/>
+<g class="d-note" style="--i:10"><rect x="205" y="495" width="100" height="80"/><text class="d-note-t" x="215" y="515">message</text><text class="d-mono" x="215" y="537">job_id</text><text class="d-mono" x="215" y="555">sent_at</text></g>
+<path class="d-edge" style="--i:11" d="M410 570V620"/><path class="d-arrow" d="M404 612L410 620L416 612Z"/><text class="d-label" style="--i:11" x="420" y="600">3 pull job</text>
+<g class="d-node furnace" style="--i:12"><rect x="320" y="620" width="180" height="170"/><text class="d-text" x="410" y="648" text-anchor="middle">Indexer</text><text class="d-text" x="410" y="666" text-anchor="middle">workers</text><text class="d-item" x="332" y="694">- pull one message</text><text class="d-item" x="332" y="714">- read the job row</text><text class="d-item" x="332" y="734">- write it to index</text><text class="d-item" x="332" y="754">- or remove if closed</text></g>
+<path class="d-edge" style="--i:13" d="M500 680H570V380H600"/><path class="d-arrow" d="M594 374L602 380L594 386Z"/><path class="d-arrow" d="M506 674L498 680L506 686Z"/><text class="d-label" style="--i:13" x="578" y="640">4 read row</text>
+<path class="d-edge" style="--i:14" d="M500 740H600"/><path class="d-arrow" d="M594 734L602 740L594 746Z"/><text class="d-label" style="--i:14" x="550" y="728" text-anchor="middle">5 write doc</text>
+<g class="d-node chest" style="--i:15"><rect x="600" y="710" width="150" height="190"/><text class="d-text" x="675" y="738" text-anchor="middle">Search</text><text class="d-text" x="675" y="756" text-anchor="middle">index</text><text class="d-item" x="612" y="784">- word -> job ids</text><text class="d-item" x="612" y="804">- card fields</text><text class="d-item" x="612" y="824">- filter fields</text></g>
+<path class="d-line" style="--i:15" d="M675 900V920"/>
+<g class="d-note" style="--i:15"><rect x="600" y="920" width="150" height="110"/><text class="d-note-t" x="612" y="940">index entry</text><text class="d-mono" x="612" y="962">job_id  key</text><text class="d-mono" x="612" y="980">title, company</text><text class="d-mono" x="612" y="998">location, status</text><text class="d-mono" x="612" y="1016">posted_at</text></g>
+<path class="d-edge accent" style="--i:16" d="M195 880H320"/><path class="d-arrow accent" d="M314 874L322 880L314 886Z"/><path class="d-arrow accent" d="M201 874L193 880L201 886Z"/><text class="d-label" style="--i:16" x="257" y="868" text-anchor="middle">GET /jobs</text>
+<g class="d-node cmd" style="--i:17"><rect x="320" y="840" width="180" height="160"/><text class="d-text" x="410" y="868" text-anchor="middle">Search</text><text class="d-text" x="410" y="886" text-anchor="middle">service</text><text class="d-item" x="332" y="914">- split into words</text><text class="d-item" x="332" y="934">- add location filter</text><text class="d-item" x="332" y="954">- best match, newest</text><text class="d-item" x="332" y="974">- return 20 + cursor</text></g>
+<path class="d-edge accent" style="--i:18" d="M500 880H600"/><path class="d-arrow accent" d="M594 874L602 880L594 886Z"/><path class="d-arrow accent" d="M506 874L498 880L506 886Z"/><text class="d-label" style="--i:18" x="550" y="868" text-anchor="middle">look up</text>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 530H150V340H410V740H600"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.48;0.85;1" calcMode="linear" path="M90 530H150V880H600"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.48;0.49;0.84;0.85;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = posting a job: the row is saved, a message is queued, and a worker updates the index. Cyan = reading: searches look words up in the index, and opening one job reads the replica.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Cache the most popular searches for a minute.</li>
+              <li>Forgive typos and match synonyms ("dev" and "developer").</li>
+              <li>Split the index across machines by job_id when one machine cannot hold it.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-15-job-search-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>What happens when a job is closed?</dt><dd>Set status to closed. The queued message makes a worker remove it from the index.</dd></div>
+            <div><dt>Why a cursor instead of page numbers?</dt><dd>New posts shift page numbers and cause repeats. A cursor remembers the last result.</dd></div>
+            <div><dt>What if the search index loses data?</dt><dd>Rebuild it from the jobs table.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Searching text with LIKE on a huge table.</li>
+            <li>Treating the search index as the only copy of the data.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Explain the search index in one sentence: "for each word, a list of the jobs that contain it".</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>The traffic numbers and the one-minute freshness are assumptions. At a smaller scale, a full-text index inside the database is also a valid answer.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://www.elastic.co/guide/en/elasticsearch/reference/current/documents-indices.html">Elasticsearch docs, documents and indices</a>; <a href="https://www.elastic.co/guide/en/elasticsearch/reference/current/paginate-search-results.html">Elasticsearch docs, paginate search results</a>. This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
+
     <article class="entry" id="2026-12-14-link-preview" data-topic="Link preview" data-domain="Read-heavy lookup" data-date="2026-12-14" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
