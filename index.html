@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-16-page-view-counter"><time datetime="2026-12-16">2026-12-16</time><span>Page view counter: queue the views, add them in batches, cache the reads</span></a></li>
         <li><a href="#2026-12-15-job-search"><time datetime="2026-12-15">2026-12-15</time><span>Job board search: a separate search index, kept fresh by a queue</span></a></li>
         <li><a href="#2026-12-14-link-preview"><time datetime="2026-12-14">2026-12-14</time><span>Link preview: fetch once in the background, then serve from cache</span></a></li>
         <li><a href="#2026-12-13-podcast-app"><time datetime="2026-12-13">2026-12-13</time><span>Podcast app: upload straight to storage, play from a CDN</span></a></li>
@@ -477,6 +478,239 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-16-page-view-counter" data-topic="Page view counter" data-domain="Counters &amp; limits" data-date="2026-12-16" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Counters &amp; limits</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-16">16 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design a page view counter</h2>
+        <p class="lede">Under a blog post you see "12,483 views". Every visit adds one, and a viral post can get thousands of visits in a single second. Counting sounds trivial, but adding 1 to the same number from thousands of places at once is the hard part.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-16-page-view-counter-sec-functional">Features</a>
+          <a href="#2026-12-16-page-view-counter-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-16-page-view-counter-sec-api">API</a>
+          <a href="#2026-12-16-page-view-counter-sec-hld">Design</a>
+          <a href="#2026-12-16-page-view-counter-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-16-page-view-counter-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">7 terms used below</span></summary>
+          <dl>
+            <div><dt>Hot row</dt><dd>One database row that many requests try to change at once. They must take turns, so they queue up behind each other.</dd></div>
+            <div><dt>Queue</dt><dd>A waiting line of messages. One part of the system adds them, and another part takes them off, so the sender never waits for the work.</dd></div>
+            <div><dt>Batch</dt><dd>A group of messages handled together. Adding 500 in one step is far cheaper than adding 1, 500 times.</dd></div>
+            <div><dt>Cache</dt><dd>A small, very fast store that remembers recent answers, so we do not ask the database again.</dd></div>
+            <div><dt>TTL</dt><dd>"Time to live". The number of seconds a cached answer is kept before it is thrown away.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It serves reads, and takes over if the main one dies.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-16-page-view-counter-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Record a view when someone opens a page.</li>
+            <li>Show a page's total views, and its views per day for the last few days.</li>
+            <li>List the most viewed pages of a day.</li>
+          </ul>
+          <p class="out">Out of scope: unique visitors, bot detection, real-time dashboards.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-16-page-view-counter-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Handle bursts.</strong> A viral page can get thousands of views a second, and recording a view must never slow the page down.</li>
+            <li><strong>Fast reads.</strong> Every page load shows a count, so reading it must be quick.</li>
+            <li><strong>Don't lose views.</strong> Counts may be a few seconds old, but a crash should not wipe out views we already accepted.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-16-page-view-counter-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/views</code></div>
+              <p>Record one view. The page loads this in the background. 202 Accepted, because the count is added a moment later. 400 if page_id is missing, 429 if one client sends too many.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "page_id": "p_42" }</pre></div>
+                <div><span class="io-l">Response 202 Accepted</span><pre>(empty)</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/pages/{page_id}/views?days=7</code></div>
+              <p>Total and per-day views for one page. 404 Not Found for an unknown page.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "page_id": "p_42",
+  "total": 12483,
+  "per_day": [ { "day": "2026-12-15",
+                 "views": 913 } ] }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/top-pages?day=2026-12-15&amp;cursor=…</code></div>
+              <p>Most viewed pages of one day. One page of 20 results plus a cursor for the next page.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "pages": [ { "page_id": "p_42",
+               "views": 913 } ],
+  "next_cursor": "c_77" }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-16-page-view-counter-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 100 million views a day. That is about 1,200 a second on average, and maybe 10,000 at a busy moment. App servers keep no data and sit behind a load balancer. Every page already has a <code>page_id</code> from the site's own pages table, and a view needs no id of its own, because we only count it.</p>
+            <h4>1. Record a view</h4>
+            <p>The simplest version: the app server runs "add 1 to this page's row for today" in the database. It works at small scale.</p>
+            <h4>2. Show counts and the top pages</h4>
+            <p>Reading a page's count is a lookup by key. Top pages is a query on one day, ordered by views, so the table has an index on <code>(day, views)</code>.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: daily_counts</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>page_id, day</td><td>text, date</td><td>primary key together: one row per page per day</td></tr>
+                  <tr><td>views</td><td>integer</td><td>how many views that day</td></tr>
+                  <tr><td>day, views</td><td>index</td><td>finds the top pages of a day</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple page view counter. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 250" role="img" aria-labelledby="2026-12-16-page-view-counter-d1-t 2026-12-16-page-view-counter-d1-d">
+                <title id="2026-12-16-page-view-counter-d1-t">Simple page view counter</title>
+                <desc id="2026-12-16-page-view-counter-d1-d">A client sends each view to one app server, which adds 1 to the page's row in the database and reads counts back. A sign shows the table the database holds.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="110" width="80" height="60"/><text class="d-text" x="50" y="146" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 140H200"/><path class="d-arrow" d="M194 134L202 140L194 146Z"/><path class="d-arrow" d="M96 134L88 140L96 146Z"/><text class="d-label" style="--i:1" x="145" y="128" text-anchor="middle">view, GET</text>
+<g class="d-node cmd" style="--i:2"><rect x="200" y="100" width="200" height="120"/><text class="d-text" x="300" y="130" text-anchor="middle">App server</text><text class="d-item" x="212" y="158">- add 1 to the row</text><text class="d-item" x="212" y="178">- read counts back</text><text class="d-item" x="212" y="198">- return the answer</text></g>
+<path class="d-edge" style="--i:3" d="M400 160H560"/><path class="d-arrow" d="M554 154L562 160L554 166Z"/><path class="d-arrow" d="M406 154L398 160L406 166Z"/><text class="d-label" style="--i:3" x="480" y="148" text-anchor="middle">add 1, read</text>
+<g class="d-node chest" style="--i:4"><rect x="560" y="130" width="190" height="60"/><text class="d-text" x="655" y="166" text-anchor="middle">Database</text></g>
+<path class="d-line" style="--i:4" d="M655 110V130"/>
+<g class="d-note" style="--i:4"><rect x="560" y="20" width="190" height="90"/><text class="d-note-t" x="572" y="40">daily_counts</text><text class="d-mono" x="572" y="62">page_id, day  PK</text><text class="d-mono" x="572" y="80">views</text><text class="d-mono" x="572" y="98">index (day, views)</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.6;1" calcMode="linear" path="M90 140H300V160H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.58;.6;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = a view: the app server adds 1 to the page's row for today. Fine for a small site, but not for a viral page.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why not just add 1 per view?</strong> A viral page is a <dfn class="term" title="One database row that many requests try to change at once. They must take turns, so they queue up behind each other.">hot row</dfn>: thousands of requests change the same row, so they wait in line, and the page slows down with them.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-16-page-view-counter-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we handle a burst of views?</h4>
+            <p>Thousands of views a second for one page cannot each be written to the same row.</p>
+            <ol class="options">
+              <li><strong>Add 1 per view.</strong> Simple and exact, but the hot row becomes the bottleneck.</li>
+              <li><strong>Count in memory on each app server.</strong> Very fast, but a crash loses every count not yet saved.</li>
+              <li class="pick"><strong>Queue, then add in batches.</strong><span class="pick-tag">Pick</span> The request only drops a message on the queue.</li>
+            </ol>
+            <p>A <dfn class="term" title="A waiting line of messages. One part of the system adds them, and another part takes them off, so the sender never waits for the work.">queue</dfn> keeps each message until a worker confirms it, so a crash loses nothing. A worker takes a <dfn class="term" title="A group of messages handled together. Adding 500 in one step is far cheaper than adding 1, 500 times.">batch</dfn> of up to 500 views, counts them per page, and adds the totals to the day rows. 500 views of a viral page become one "add 500" instead of 500 updates. If a worker dies after saving but before confirming, that batch is counted twice. For a display count that is acceptable. Billing would need exact dedupe.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we keep reads fast?</h4>
+            <p>Every page load asks for a count, and popular pages ask all the time.</p>
+            <ol class="options">
+              <li><strong>Sum raw view records.</strong> Always exact, but slow, since it reads millions of records.</li>
+              <li><strong>Read the daily_counts rows.</strong> One lookup by key, but still a database trip on every page load.</li>
+              <li class="pick"><strong>Daily rows plus a cache.</strong><span class="pick-tag">Pick</span> Most reads never reach the database.</li>
+            </ol>
+            <p>The stats service checks the <dfn class="term" title="A small, very fast store that remembers recent answers, so we do not ask the database again.">cache</dfn> first. On a miss it reads the <dfn class="term" title="A live copy of a database on another machine. It serves reads, and takes over if the main one dies.">replica</dfn> and saves the answer. A page's counts are kept for 30 seconds, and the top-pages list for 60, each with a <dfn class="term" title="Time to live: the number of seconds a cached answer is kept before it is thrown away.">TTL</dfn>. Nothing clears them early, since a count a few seconds old is fine. If the cache is down, reads fall back to the replica: slower, but correct.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added the queue, the aggregator workers and the cache. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> routes by path. Views are written constantly and counts are read constantly, so the collect and stats services run and scale separately. If the queue is down, collect answers 503 and some views are lost, which an approximate counter can accept. Reads still work.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-16-page-view-counter-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final page view counter system. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 840" role="img" aria-labelledby="2026-12-16-page-view-counter-d2-t 2026-12-16-page-view-counter-d2-d">
+                <title id="2026-12-16-page-view-counter-d2-t">Final page view counter system</title>
+                <desc id="2026-12-16-page-view-counter-d2-d">A client goes through an API gateway. POST views goes to the collect service, which puts a view message on the queue and replies 202. Aggregator workers pull a batch, count views per page, and add the totals to the daily counts rows in the database. GET requests go to the stats service, which checks the cache first and, on a miss, reads the database replica. Signs show what the queue, cache and database hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="340" width="80" height="60"/><text class="d-text" x="50" y="376" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 370H105"/><path class="d-arrow" d="M99 364L107 370L99 376Z"/><path class="d-arrow" d="M96 364L88 370L96 376Z"/>
+<g class="d-node" style="--i:1"><rect x="105" y="60" width="90" height="740"/><text class="d-text" x="150" y="430" text-anchor="middle">API</text><text class="d-text" x="150" y="448" text-anchor="middle">gateway</text><text class="d-item" x="113" y="476">- one door</text><text class="d-item" x="113" y="496">- by path</text></g>
+<path class="d-edge accent" style="--i:2" d="M195 180H320"/><path class="d-arrow accent" d="M314 174L322 180L314 186Z"/><path class="d-arrow accent" d="M201 174L193 180L201 186Z"/><text class="d-label" style="--i:2" x="257" y="168" text-anchor="middle">GET pages, top</text>
+<g class="d-node cmd" style="--i:3"><rect x="320" y="100" width="180" height="160"/><text class="d-text" x="410" y="128" text-anchor="middle">Stats</text><text class="d-text" x="410" y="146" text-anchor="middle">service</text><text class="d-item" x="332" y="174">- check cache first</text><text class="d-item" x="332" y="194">- on a miss, use replica</text><text class="d-item" x="332" y="214">- save answer in cache</text><text class="d-item" x="332" y="234">- return counts, top</text></g>
+<path class="d-edge accent" style="--i:4" d="M500 150H600"/><path class="d-arrow accent" d="M594 144L602 150L594 156Z"/><path class="d-arrow accent" d="M506 144L498 150L506 156Z"/><text class="d-label" style="--i:4" x="550" y="138" text-anchor="middle">check first</text>
+<g class="d-node gem" style="--i:5"><rect x="600" y="100" width="150" height="100"/><text class="d-text" x="675" y="128" text-anchor="middle">Cache</text><text class="d-item" x="612" y="156">- fast, in memory</text><text class="d-item" x="612" y="176">- expires by TTL</text></g>
+<path class="d-line" style="--i:5" d="M675 200V220"/>
+<g class="d-note" style="--i:5"><rect x="600" y="220" width="150" height="116"/><text class="d-note-t" x="612" y="240">cache entries</text><text class="d-mono" x="612" y="262">page:{id}:7d</text><text class="d-mono" x="612" y="280">-&gt; counts, 30 s</text><text class="d-mono" x="612" y="298">top:{day}</text><text class="d-mono" x="612" y="316">-&gt; list, 60 s</text></g>
+<path class="d-edge accent" style="--i:6" d="M500 220H570V500H600"/><path class="d-arrow accent" d="M594 494L602 500L594 506Z"/><path class="d-arrow accent" d="M506 214L498 220L506 226Z"/><text class="d-label" style="--i:6" x="562" y="360" text-anchor="end">on miss</text>
+<path class="d-edge" style="--i:7" d="M195 370H320"/><path class="d-arrow" d="M314 364L322 370L314 376Z"/><path class="d-arrow" d="M201 364L193 370L201 376Z"/><text class="d-label" style="--i:7" x="257" y="358" text-anchor="middle">POST /views</text>
+<g class="d-node cmd" style="--i:8"><rect x="320" y="300" width="180" height="140"/><text class="d-text" x="410" y="328" text-anchor="middle">Collect</text><text class="d-text" x="410" y="346" text-anchor="middle">service</text><text class="d-item" x="332" y="374">- check the page_id</text><text class="d-item" x="332" y="394">- queue one message</text><text class="d-item" x="332" y="414">- reply 202 at once</text></g>
+<path class="d-edge" style="--i:9" d="M410 440V490"/><path class="d-arrow" d="M404 482L410 490L416 482Z"/><text class="d-label" style="--i:9" x="420" y="470">1 add message</text>
+<g class="d-node furnace" style="--i:10"><rect x="320" y="490" width="180" height="70"/><text class="d-text" x="410" y="518" text-anchor="middle">Queue</text><text class="d-sub" x="410" y="540" text-anchor="middle">view messages</text></g>
+<path class="d-line" style="--i:10" d="M305 525H320"/>
+<g class="d-note" style="--i:10"><rect x="205" y="485" width="100" height="80"/><text class="d-note-t" x="215" y="505">message</text><text class="d-mono" x="215" y="527">page_id</text><text class="d-mono" x="215" y="545">viewed_at</text></g>
+<path class="d-edge" style="--i:11" d="M410 560V610"/><path class="d-arrow" d="M404 602L410 610L416 602Z"/><text class="d-label" style="--i:11" x="420" y="590">2 pull batch</text>
+<g class="d-node furnace" style="--i:12"><rect x="320" y="610" width="180" height="170"/><text class="d-text" x="410" y="638" text-anchor="middle">Aggregator</text><text class="d-text" x="410" y="656" text-anchor="middle">workers</text><text class="d-item" x="332" y="684">- pull up to 500 views</text><text class="d-item" x="332" y="704">- count them per page</text><text class="d-item" x="332" y="724">- add to the day row</text><text class="d-item" x="332" y="744">- then confirm batch</text></g>
+<path class="d-edge" style="--i:13" d="M500 680H600"/><path class="d-arrow" d="M594 674L602 680L594 686Z"/><text class="d-label" style="--i:13" x="550" y="668" text-anchor="middle">3 add counts</text>
+<g class="d-node chest" style="--i:14"><rect x="600" y="440" width="150" height="260"/><text class="d-text" x="675" y="468" text-anchor="middle">Database</text><text class="d-sub" x="675" y="488" text-anchor="middle">primary + replica</text><text class="d-item" x="612" y="516">- primary: writes</text><text class="d-item" x="612" y="536">- replica: reads</text><text class="d-item" x="612" y="556">- replica takes over</text><text class="d-item" x="612" y="576">  if primary dies</text></g>
+<path class="d-line" style="--i:14" d="M675 700V720"/>
+<g class="d-note" style="--i:14"><rect x="600" y="720" width="150" height="100"/><text class="d-note-t" x="612" y="740">daily_counts</text><text class="d-mono" x="612" y="762">page_id, day  PK</text><text class="d-mono" x="612" y="780">views</text><text class="d-mono" x="612" y="798">index (day, views)</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.4;1" calcMode="linear" path="M90 370H410V680H600"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.38;.4;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.48;0.85;1" calcMode="linear" path="M90 370H150V180H410V150H600"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.48;0.49;0.84;0.85;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = recording a view: it is queued, then counted in batches into the day rows. Cyan = reading: the cache answers first, and the replica answers on a miss.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Count unique visitors, not just views.</li>
+              <li>Filter out bots before counting.</li>
+              <li>Split the counts across machines by page_id when one database is not enough.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-16-page-view-counter-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>Do counts need to be exact?</dt><dd>For a display count, a few seconds old and a rare double count are fine. For billing, use exact dedupe.</dd></div>
+            <div><dt>What if one page gets all the traffic?</dt><dd>Batching turns thousands of views into a few updates to that row.</dd></div>
+            <div><dt>Why return 202, not 200?</dt><dd>The view is accepted but not counted yet.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Updating one row once per view.</li>
+            <li>Keeping counts only in server memory, so a crash loses them.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Say out loud where you accept approximate numbers. It shows you know which data must be exact.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>The traffic numbers, batch size and TTLs are assumptions. Counting in a fast in-memory store and saving it to the database every few seconds is another valid answer.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://www.hellointerview.com/learn/system-design/problem-breakdowns/ad-click-aggregator">Hello Interview, ad click aggregator</a>; <a href="https://www.postgresql.org/docs/current/explicit-locking.html">PostgreSQL docs, explicit locking</a>. This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-15-job-search" data-topic="Job board search" data-domain="Search" data-date="2026-12-15" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
