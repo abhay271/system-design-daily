@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-17-live-chat-support"><time datetime="2026-12-17">2026-12-17</time><span>Live chat support: pub/sub reaches every server, a queue hands out agents</span></a></li>
         <li><a href="#2026-12-16-page-view-counter"><time datetime="2026-12-16">2026-12-16</time><span>Page view counter: queue the views, add them in batches, cache the reads</span></a></li>
         <li><a href="#2026-12-15-job-search"><time datetime="2026-12-15">2026-12-15</time><span>Job board search: a separate search index, kept fresh by a queue</span></a></li>
         <li><a href="#2026-12-14-link-preview"><time datetime="2026-12-14">2026-12-14</time><span>Link preview: fetch once in the background, then serve from cache</span></a></li>
@@ -478,6 +479,276 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-17-live-chat-support" data-topic="Live chat support" data-domain="Real-time messaging" data-date="2026-12-17" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Real-time messaging</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-17">17 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design live chat support</h2>
+        <p class="lede">You open the chat bubble on a shop's site, type "my order is late", and an agent answers. Messages must arrive instantly, and each customer must land with one free agent.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-17-live-chat-support-sec-functional">Features</a>
+          <a href="#2026-12-17-live-chat-support-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-17-live-chat-support-sec-api">API</a>
+          <a href="#2026-12-17-live-chat-support-sec-hld">Design</a>
+          <a href="#2026-12-17-live-chat-support-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-17-live-chat-support-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">7 terms used below</span></summary>
+          <dl>
+            <div><dt>WebSocket</dt><dd>A connection that stays open after the first request, so the server can push data to the browser whenever it wants.</dd></div>
+            <div><dt>Polling</dt><dd>The browser asks again and again, every few seconds, whether anything new has arrived.</dd></div>
+            <div><dt>Pub/sub</dt><dd>Publish and subscribe. A server publishes a message to a named channel, and every server subscribed to that channel receives a copy.</dd></div>
+            <div><dt>Race condition</dt><dd>Two requests act at the same moment, each on a stale view of the data, and together they break a rule.</dd></div>
+            <div><dt>Queue</dt><dd>A waiting line of messages. One part of the system adds them, and another part takes them off in order.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It serves reads, and takes over if the main one dies.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-17-live-chat-support-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>A customer starts a chat and is matched to a free support agent.</li>
+            <li>The customer and the agent exchange messages live.</li>
+            <li>Either side can reload and see the chat so far.</li>
+            <li>Either side can end the chat, which frees the agent.</li>
+          </ul>
+          <p class="out">Out of scope: agent login, attachments, typing indicators, bots.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-17-live-chat-support-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Instant delivery.</strong> A slow reply makes the chat feel broken.</li>
+            <li><strong>Fair matching.</strong> One agent per customer, and no agent gets more than 3 chats at once.</li>
+            <li><strong>Don't lose messages.</strong> A crash must not erase a message the sender saw as sent.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-17-live-chat-support-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/conversations</code></div>
+              <p>Start a chat. 201 Created with status "waiting", because matching happens a moment later. 409 Conflict if the customer already has an open chat.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "topic": "orders" }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "conversation_id": "c_7",
+  "status": "waiting" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/chat?conversation_id=c_7</code></div>
+              <p>Opens a <dfn class="term" title="A connection that stays open after the first request, so the server can push data to the browser whenever it wants.">WebSocket</dfn>. 101 Switching Protocols on success, 403 Forbidden unless the caller is that chat's customer or agent. Then both sides send and receive JSON messages of up to 2,000 characters.</p>
+              <div class="io">
+                <div><span class="io-l">Sent over the socket</span><pre>{ "text": "Hi, my order is late" }</pre></div>
+                <div><span class="io-l">Pushed to both sides</span><pre>{ "message_id": "m_9f2",
+  "sender": "customer",
+  "text": "Hi, my order is late" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/conversations/{id}/messages?cursor=…</code></div>
+              <p>One page of 50 messages, newest first, plus a cursor for older ones. 404 for an unknown chat.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "messages": [ { "message_id": "m_9f2",
+                 "sender": "customer",
+                 "text": "Hi…" } ],
+  "next_cursor": "c_31" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method patch">PATCH</span><code>/conversations/{id}</code></div>
+              <p>End the chat. Closing twice is harmless.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "status": "closed" }</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "conversation_id": "c_7",
+  "status": "closed" }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-17-live-chat-support-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 10,000 chats are open at the busiest moment, each sending a message every 20 seconds. That is about 500 messages a second, which one database handles easily. The harder part is 10,000 open connections, so we run several chat servers behind a load balancer. A conversation gets a random UUID, and a message gets a time-ordered ID (UUIDv7 style), so sorting by ID sorts by time.</p>
+            <h4>1. Start a chat and get an agent</h4>
+            <p>Save a conversations row as "waiting", then give it to an agent who is online with fewer than 3 active chats.</p>
+            <h4>2. Send and receive messages</h4>
+            <p>Each user keeps one open connection to a chat server. A message is saved, then pushed down the other user's connection.</p>
+            <h4>3. History and ending a chat</h4>
+            <p>The messages table is keyed by <code>(conv_id, msg_id)</code>, so one range read returns a chat in order. Ending a chat frees one of the agent's slots.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: conversations</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>conv_id</td><td>uuid</td><td>primary key</td></tr>
+                  <tr><td>customer_id, agent_id</td><td>text</td><td>agent_id is empty until matched</td></tr>
+                  <tr><td>status</td><td>text</td><td>waiting, active or closed</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: agents</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>agent_id</td><td>text</td><td>primary key</td></tr>
+                  <tr><td>online, active_chats</td><td>bool, int</td><td>matching needs online and fewer than 3</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: messages</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>conv_id, msg_id</td><td>uuid, uuid</td><td>primary key together: one chat's messages sit side by side, in time order</td></tr>
+                  <tr><td>sender_id, text</td><td>text, text</td><td>who sent it, and what</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple live chat support. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 250" role="img" aria-labelledby="2026-12-17-live-chat-support-d1-t 2026-12-17-live-chat-support-d1-d">
+                <title id="2026-12-17-live-chat-support-d1-t">Simple live chat support</title>
+                <desc id="2026-12-17-live-chat-support-d1-d">A client keeps one WebSocket open to an app server. The app server saves each message in the database and pushes it to the other side. A sign shows the three tables the database holds.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="110" width="80" height="60"/><text class="d-text" x="50" y="146" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M90 140H200"/><path class="d-arrow" d="M194 134L202 140L194 146Z"/><path class="d-arrow" d="M96 134L88 140L96 146Z"/><text class="d-label" style="--i:1" x="145" y="128" text-anchor="middle">WebSocket</text>
+<g class="d-node cmd" style="--i:2"><rect x="200" y="100" width="200" height="120"/><text class="d-text" x="300" y="130" text-anchor="middle">App server</text><text class="d-item" x="212" y="158">- keep connection open</text><text class="d-item" x="212" y="178">- save each message</text><text class="d-item" x="212" y="198">- push it to the other</text></g>
+<path class="d-edge" style="--i:3" d="M400 160H560"/><path class="d-arrow" d="M554 154L562 160L554 166Z"/><path class="d-arrow" d="M406 154L398 160L406 166Z"/><text class="d-label" style="--i:3" x="480" y="148" text-anchor="middle">save, read</text>
+<g class="d-node chest" style="--i:4"><rect x="560" y="130" width="190" height="60"/><text class="d-text" x="655" y="166" text-anchor="middle">Database</text></g>
+<path class="d-line" style="--i:4" d="M655 110V130"/>
+<g class="d-note" style="--i:4"><rect x="560" y="20" width="190" height="90"/><text class="d-note-t" x="572" y="40">3 tables</text><text class="d-mono" x="572" y="62">conversations</text><text class="d-mono" x="572" y="80">agents</text><text class="d-mono" x="572" y="98">messages</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.6;1" calcMode="linear" path="M90 140H300V160H560"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.58;.6;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = a message: the app server saves it, then pushes it to the other side. This works while everyone is on one server.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why save before pushing?</strong> If we pushed first and crashed before saving, someone saw a message the history lacks. Saving first means every message anyone saw is stored.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-17-live-chat-support-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How does a message reach the other person's server?</h4>
+            <p>The customer and agent are usually on different chat servers.</p>
+            <ol class="options">
+              <li><strong><dfn class="term" title="The browser asks again and again, every few seconds, whether anything new has arrived.">Polling</dfn>.</strong> Simple, but replies arrive late and most requests find nothing.</li>
+              <li><strong>Everyone on one server.</strong> Instant, but one machine cannot hold every connection.</li>
+              <li class="pick"><strong>WebSocket plus <dfn class="term" title="Publish and subscribe. A server publishes a message to a named channel, and every server subscribed to that channel receives a copy.">pub/sub</dfn>.</strong><span class="pick-tag">Pick</span> Any server reaches any other.</li>
+            </ol>
+            <p>Each chat gets a channel, and a chat server subscribes to the channels of the chats its users are in. On a new message it saves it and publishes it, and every subscribed server pushes it down its sockets. No server needs to know where anyone is connected. Pub/sub keeps nothing for absent subscribers, so a reconnecting client fetches history after its last message_id.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we give each customer exactly one agent?</h4>
+            <p>Customers arrive at once, and agents have limited room.</p>
+            <ol class="options">
+              <li><strong>Find a free agent, then update it.</strong> Two customers can both see agent A as free and both get her, a <dfn class="term" title="Two requests act at the same moment, each on a stale view of the data, and together they break a rule.">race condition</dfn>.</li>
+              <li><strong>One global lock around matching.</strong> Correct, but every match waits for the others.</li>
+              <li class="pick"><strong>A <dfn class="term" title="A waiting line of messages. One part of the system adds them, and another part takes them off in order.">queue</dfn> plus one atomic update.</strong><span class="pick-tag">Pick</span></li>
+            </ol>
+            <p>Waiting chats go on a queue. A worker takes the oldest and runs one statement: "add 1 to this agent's active_chats if it is below 3". The database checks and changes it in one step, so two workers never take the last slot. If no row changes, it tries another agent. If nobody has room, the chat waits on the queue and is retried. The worker sets the chat's agent only if it is still empty (so a repeat cannot match twice), then tells the chat service so both sides see "agent joined".</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added pub/sub and the matching queue with its workers. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> routes by path. Open connections, short web calls and matching have different loads, so each runs and scales separately. History may lag a moment, since it reads from a <dfn class="term" title="A live copy of a database on another machine. It serves reads, and takes over if the main one dies.">replica</dfn>. If the queue is down, creating a chat answers 503 and the customer retries.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-17-live-chat-support-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final live chat support system. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 850" role="img" aria-labelledby="2026-12-17-live-chat-support-d2-t 2026-12-17-live-chat-support-d2-d">
+                <title id="2026-12-17-live-chat-support-d2-t">Final live chat support system</title>
+                <desc id="2026-12-17-live-chat-support-d2-d">A client goes through an API gateway. GET chat opens a WebSocket to the chat service, which saves each message in the database and publishes it on a pub/sub channel for that chat, from which every chat server pushes it to the people in the chat. POST conversations goes to the support service, which saves a chat row and adds the chat to the waiting queue. Assignment workers pull the oldest waiting chat, claim a free slot on an agent with one conditional update in the database, and tell the chat service the agent joined. Signs show what the queue, pub/sub and database hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="400" width="75" height="60"/><text class="d-text" x="47" y="436" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M85 430H105"/><path class="d-arrow" d="M99 424L107 430L99 436Z"/><path class="d-arrow" d="M91 424L83 430L91 436Z"/>
+<g class="d-node" style="--i:1"><rect x="105" y="40" width="80" height="780"/><text class="d-text" x="145" y="250" text-anchor="middle">API</text><text class="d-text" x="145" y="268" text-anchor="middle">gateway</text><text class="d-item" x="113" y="296">- one door</text><text class="d-item" x="113" y="316">- by path</text></g>
+<path class="d-edge accent" style="--i:2" d="M185 140H360"/><path class="d-arrow accent" d="M354 134L362 140L354 146Z"/><path class="d-arrow accent" d="M191 134L183 140L191 146Z"/><text class="d-label" style="--i:2" x="272" y="128" text-anchor="middle">GET /chat (WebSocket)</text>
+<g class="d-node cmd" style="--i:3"><rect x="360" y="60" width="170" height="160"/><text class="d-text" x="445" y="88" text-anchor="middle">Chat</text><text class="d-text" x="445" y="106" text-anchor="middle">service</text><text class="d-item" x="372" y="134">- keep WebSocket open</text><text class="d-item" x="372" y="154">- save message first</text><text class="d-item" x="372" y="174">- publish to the chat</text><text class="d-item" x="372" y="194">- push what arrives</text></g>
+<path class="d-edge accent" style="--i:4" d="M530 100H610"/><path class="d-arrow accent" d="M604 94L612 100L604 106Z"/><path class="d-arrow accent" d="M536 94L528 100L536 106Z"/><text class="d-label" style="--i:4" x="570" y="88" text-anchor="middle">pub/sub</text>
+<g class="d-node furnace" style="--i:5"><rect x="610" y="60" width="140" height="90"/><text class="d-text" x="680" y="88" text-anchor="middle">Pub/sub</text><text class="d-item" x="622" y="116">- channel per chat</text><text class="d-item" x="622" y="136">- fans out messages</text></g>
+<path class="d-line" style="--i:5" d="M680 150V170"/>
+<g class="d-note" style="--i:5"><rect x="610" y="170" width="140" height="80"/><text class="d-note-t" x="622" y="190">channel</text><text class="d-mono" x="622" y="212">chat:{conv_id}</text><text class="d-mono" x="622" y="230">-&gt; new message</text></g>
+<path class="d-edge accent" style="--i:6" d="M530 200H570V370H610"/><path class="d-arrow accent" d="M604 364L612 370L604 376Z"/><text class="d-label" style="--i:6" x="578" y="300">save msg</text>
+<path class="d-edge" style="--i:7" d="M445 300V240"/><path class="d-arrow" d="M439 248L445 240L451 248Z"/><text class="d-label" style="--i:7" x="455" y="275">5 agent joined</text>
+<g class="d-node furnace" style="--i:8"><rect x="360" y="300" width="170" height="160"/><text class="d-text" x="445" y="328" text-anchor="middle">Assignment</text><text class="d-text" x="445" y="346" text-anchor="middle">workers</text><text class="d-item" x="372" y="374">- take oldest waiting</text><text class="d-item" x="372" y="394">- find agent with room</text><text class="d-item" x="372" y="414">- claim slot, save agent</text><text class="d-item" x="372" y="434">- tell the chat service</text></g>
+<path class="d-edge" style="--i:9" d="M530 420H610"/><path class="d-arrow" d="M604 414L612 420L604 426Z"/><text class="d-label" style="--i:9" x="570" y="408" text-anchor="middle">4 claim</text>
+<path class="d-edge" style="--i:10" d="M445 520V460"/><path class="d-arrow" d="M439 468L445 460L451 468Z"/><text class="d-label" style="--i:10" x="455" y="497">3 pull chat</text>
+<g class="d-node furnace" style="--i:11"><rect x="360" y="520" width="170" height="70"/><text class="d-text" x="445" y="548" text-anchor="middle">Queue</text><text class="d-sub" x="445" y="570" text-anchor="middle">waiting chats</text></g>
+<path class="d-line" style="--i:11" d="M335 555H360"/>
+<g class="d-note" style="--i:11"><rect x="215" y="515" width="120" height="80"/><text class="d-note-t" x="227" y="535">waiting chat</text><text class="d-mono" x="227" y="557">conv_id</text><text class="d-mono" x="227" y="575">queued_at</text></g>
+<path class="d-edge" style="--i:12" d="M445 650V590"/><path class="d-arrow" d="M439 598L445 590L451 598Z"/><text class="d-label" style="--i:12" x="455" y="628">2 queue chat</text>
+<path class="d-edge" style="--i:13" d="M185 690H360"/><path class="d-arrow" d="M354 684L362 690L354 696Z"/><path class="d-arrow" d="M191 684L183 690L191 696Z"/><text class="d-label" style="--i:13" x="272" y="680" text-anchor="middle">POST /conversations</text>
+<path class="d-edge" style="--i:14" d="M185 730H360"/><path class="d-arrow" d="M354 724L362 730L354 736Z"/><path class="d-arrow" d="M191 724L183 730L191 736Z"/><text class="d-label" style="--i:14" x="272" y="720" text-anchor="middle">GET …/messages</text>
+<path class="d-edge" style="--i:15" d="M185 770H360"/><path class="d-arrow" d="M354 764L362 770L354 776Z"/><path class="d-arrow" d="M191 764L183 770L191 776Z"/><text class="d-label" style="--i:15" x="272" y="760" text-anchor="middle">PATCH …/{id}</text>
+<g class="d-node cmd" style="--i:16"><rect x="360" y="650" width="170" height="160"/><text class="d-text" x="445" y="678" text-anchor="middle">Support</text><text class="d-text" x="445" y="696" text-anchor="middle">service</text><text class="d-item" x="372" y="724">- create the chat row</text><text class="d-item" x="372" y="744">- queue it for matching</text><text class="d-item" x="372" y="764">- close chat, free slot</text><text class="d-item" x="372" y="784">- read history, replica</text></g>
+<path class="d-edge" style="--i:17" d="M530 760H570V480H610"/><path class="d-arrow" d="M604 474L612 480L604 486Z"/>
+<text class="d-label" style="--i:17" x="536" y="782">1 save</text>
+<g class="d-node chest" style="--i:18"><rect x="610" y="330" width="140" height="170"/><text class="d-text" x="680" y="358" text-anchor="middle">Database</text><text class="d-sub" x="680" y="380" text-anchor="middle">primary + replica</text><text class="d-item" x="622" y="408">- primary: writes</text><text class="d-item" x="622" y="428">- replica: reads</text><text class="d-item" x="622" y="448">- replica takes</text><text class="d-item" x="622" y="468">  over if it dies</text></g>
+<path class="d-line" style="--i:18" d="M680 500V525"/>
+<g class="d-note" style="--i:18"><rect x="590" y="525" width="160" height="298"/><text class="d-note-t" x="602" y="547">conversations</text><text class="d-mono" x="602" y="569">conv_id  PK</text><text class="d-mono" x="602" y="587">customer_id</text><text class="d-mono" x="602" y="605">agent_id, status</text><text class="d-note-t" x="602" y="637">agents</text><text class="d-mono" x="602" y="659">agent_id  PK</text><text class="d-mono" x="602" y="677">online</text><text class="d-mono" x="602" y="695">active_chats</text><text class="d-note-t" x="602" y="727">messages</text><text class="d-mono" x="602" y="749">conv_id, msg_id PK</text><text class="d-mono" x="602" y="767">sender_id, text</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.45;1" calcMode="linear" path="M85 430H145V690H445V420H610"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.43;.45;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M85 430H145V140H445V100H610"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = starting a chat: saved, queued, then matched to an agent by a workers step. Cyan = a message sent live: saved first, then published so every chat server can push it. In arrow labels, … stands for /conversations/{id}.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Typing indicators and read receipts.</li>
+              <li>Route by topic, and let agents transfer a chat.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-17-live-chat-support-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>What if the customer's connection drops?</dt><dd>It reconnects and asks for messages after its last message_id.</dd></div>
+            <div><dt>What if a chat server crashes?</dt><dd>Clients reconnect to any server, which resubscribes. Saved messages are safe.</dd></div>
+            <div><dt>Could we track which server holds which user instead of pub/sub?</dt><dd>Yes, but it needs cleaning when a connection dies.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Checking for a free agent, then updating it, as two steps.</li>
+            <li>Pushing a message before saving it.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Say what must be exact and what can be late.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>The traffic numbers, the limit of 3 chats and the retry delay are assumptions. A lookup table can replace pub/sub.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://www.hellointerview.com/learn/system-design/problem-breakdowns/whatsapp">Hello Interview, WhatsApp breakdown</a>; <a href="https://redis.io/docs/latest/develop/pubsub/">Redis docs, Pub/Sub</a>; <a href="https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API">MDN, WebSockets API</a>. This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-16-page-view-counter" data-topic="Page view counter" data-domain="Counters &amp; limits" data-date="2026-12-16" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
