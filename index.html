@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-19-activity-feed"><time datetime="2026-12-19">2026-12-19</time><span>Activity feed: copy each event into followers' lists, merge huge projects at read time</span></a></li>
         <li><a href="#2026-12-18-report-export"><time datetime="2026-12-18">2026-12-18</time><span>Report export: a queue and workers build the file, a signed link delivers it</span></a></li>
         <li><a href="#2026-12-17-live-chat-support"><time datetime="2026-12-17">2026-12-17</time><span>Live chat support: pub/sub reaches every server, a queue hands out agents</span></a></li>
         <li><a href="#2026-12-16-page-view-counter"><time datetime="2026-12-16">2026-12-16</time><span>Page view counter: queue the views, add them in batches, cache the reads</span></a></li>
@@ -480,6 +481,265 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-19-activity-feed" data-topic="Activity feed" data-domain="Feeds" data-date="2026-12-19" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Feeds</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-19">19 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design an activity feed</h2>
+        <p class="lede">A team dashboard shows "Asha merged PR 7" and "Ravi opened an issue" for the projects you follow, newest first. Showing it instantly to millions of readers is the hard part.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-19-activity-feed-sec-functional">Features</a>
+          <a href="#2026-12-19-activity-feed-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-19-activity-feed-sec-entities">Entities</a>
+          <a href="#2026-12-19-activity-feed-sec-api">API</a>
+          <a href="#2026-12-19-activity-feed-sec-hld">Design</a>
+          <a href="#2026-12-19-activity-feed-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-19-activity-feed-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">7 terms used below</span></summary>
+          <dl>
+            <div><dt>Cursor</dt><dd>A bookmark for "where the last page ended". The next request sends it back to get the page after it.</dd></div>
+            <div><dt>Fan-out</dt><dd>Copying one new item into many followers' feeds. "On write" means we copy when the event happens; "on read" means we gather when someone opens the feed.</dd></div>
+            <div><dt>Queue</dt><dd>A waiting line of messages. One part of the system adds them, and another part takes them off in order.</dd></div>
+            <div><dt>Worker</dt><dd>A background program that takes jobs off a queue and does them, away from the user's request.</dd></div>
+            <div><dt>Cache</dt><dd>A fast memory store (such as Redis) that holds ready-made answers, so we skip the slower database.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It serves reads, and takes over if the main one dies.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-19-activity-feed-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Record an event in a project ("Asha merged PR 7").</li>
+            <li>Follow or unfollow a project.</li>
+            <li>See my feed: events from followed projects, newest first.</li>
+          </ul>
+          <p class="out">Out of scope: likes, comments, ranking by relevance, privacy rules.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-19-activity-feed-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Fast feed.</strong> Opening it is the most common action.</li>
+            <li><strong>Fresh enough.</strong> A few seconds of delay is fine.</li>
+            <li><strong>No lost events.</strong> Once saved, an event must survive a crash.</li>
+            <li><strong>Huge projects.</strong> One project with a million followers must not slow the rest.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-19-activity-feed-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Event:</strong> who did what in which project, and when.</li>
+            <li><strong>Follow:</strong> one user following one project.</li>
+            <li><strong>Feed:</strong> the newest events a user should see.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-19-activity-feed-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/events</code></div>
+              <p>Record an event. The actor comes from the auth token. 403 if the user is not in the project.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "project_id": "p_9",
+  "type": "pr_merged",
+  "text": "Merged PR 7" }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "event_id": "ev_8f2" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method put">PUT</span><code>/follows/{project_id}</code></div>
+              <p>Follow a project. Repeating it changes nothing. DELETE on the same path unfollows.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 204 No Content</span><pre>(empty)</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/feed?cursor=&amp;limit=20</code></div>
+              <p>One page of the caller's feed. The cursor is the id of the last event seen, so new events arriving never shift or repeat a page.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "events": [ { "event_id": "ev_8f2",
+    "text": "Merged PR 7" } ],
+  "next_cursor": "ev_8f2" }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-19-activity-feed-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 1M users and 5M new events a day, about 60 a second. A typical event has about 50 followers, and users open the feed 10M times a day (about 115 a second). Requests go to identical app servers that keep no data, behind a load balancer. Event IDs come from a Snowflake-style generator (time first, then machine and counter), so a bigger ID always means newer.</p>
+            <h4>1. Record events</h4>
+            <p>The app server writes a row to the events table and answers 201.</p>
+            <h4>2. Follow a project</h4>
+            <p>It inserts a row into follows. The primary key makes a second follow a harmless repeat.</p>
+            <h4>3. Show the feed</h4>
+            <p>Simplest version: look up the projects the user follows, fetch their newest events, merge, sort and return 20. This is <dfn class="term" title="Copying one new item into many followers' feeds. On write means we copy when the event happens; on read means we gather when someone opens the feed.">fan-out</dfn> on read. Correct, and fine for a small app.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: events</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>event_id</td><td>bigint</td><td>primary key, time-ordered</td></tr>
+                  <tr><td>project_id, event_id</td><td></td><td>index: a project's newest events</td></tr>
+                  <tr><td>actor_id, type, text, created_at</td><td>text, time</td><td>what happened</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: follows</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>user_id, project_id</td><td>text</td><td>primary key: a user's projects</td></tr>
+                  <tr><td>project_id</td><td>text</td><td>index: a project's followers</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple activity feed. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 320" role="img" aria-labelledby="2026-12-19-activity-feed-d1-t 2026-12-19-activity-feed-d1-d">
+                <title id="2026-12-19-activity-feed-d1-t">Simple activity feed</title>
+                <desc id="2026-12-19-activity-feed-d1-d">A client sends requests to an app server. The app server saves events and follows in a database and builds the feed by joining them. A sign shows the two tables.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="80" width="70" height="60"/><text class="d-text" x="45" y="116" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M80 110H180"/><path class="d-arrow" d="M174 104L182 110L174 116Z"/><path class="d-arrow" d="M86 104L78 110L86 116Z"/><text class="d-label" style="--i:1" x="130" y="98" text-anchor="middle">1 POST/GET</text>
+<g class="d-node cmd" style="--i:2"><rect x="180" y="55" width="190" height="110"/><text class="d-text" x="275" y="83" text-anchor="middle">App server</text><text class="d-item" x="192" y="108">- save events, follows</text><text class="d-item" x="192" y="128">- find followed projects</text><text class="d-item" x="192" y="148">- merge, newest first</text></g>
+<path class="d-edge" style="--i:3" d="M370 110H470"/><path class="d-arrow" d="M464 104L472 110L464 116Z"/><path class="d-arrow" d="M376 104L368 110L376 116Z"/><text class="d-label" style="--i:3" x="420" y="98" text-anchor="middle">2 save, read</text>
+<g class="d-node chest" style="--i:4"><rect x="470" y="80" width="150" height="60"/><text class="d-text" x="545" y="116" text-anchor="middle">Database</text></g>
+<path class="d-line" style="--i:4" d="M545 140V165"/>
+<g class="d-note" style="--i:4"><rect x="450" y="165" width="190" height="140"/><text class="d-note-t" x="462" y="187">events</text><text class="d-mono" x="462" y="209">event_id  PK</text><text class="d-mono" x="462" y="227">project_id, text</text><text class="d-note-t" x="462" y="257">follows</text><text class="d-mono" x="462" y="279">user_id+project_id PK</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.5;1" calcMode="linear" path="M80 110H470"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.48;.5;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = a request: the app server saves an event, or merges followed projects' events into a feed.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why gather the feed ahead of time?</strong> Total work is similar, but copying runs in the background, while merging makes the reader wait.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-19-activity-feed-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we make the feed open fast?</h4>
+            <p>Merging dozens of projects on every open is slow.</p>
+            <ol class="options">
+              <li><strong>Merge on read (the simple version).</strong> No extra storage, but every open repeats the same work.</li>
+              <li class="pick"><strong>Copy on write into a per-user list.</strong><span class="pick-tag">Pick</span> Opening the feed becomes one cheap read.</li>
+              <li><strong>Cache the merged page for a minute.</strong> Cheap, but every first open still merges.</li>
+            </ol>
+            <p>When an event is saved, its ID goes onto a <dfn class="term" title="A waiting line of messages. One part of the system adds them, and another part takes them off in order.">queue</dfn>. <dfn class="term" title="A background program that takes jobs off a queue and does them, away from the user's request.">Workers</dfn> look up the project's followers and add the ID to each follower's list in a <dfn class="term" title="A fast memory store (such as Redis) that holds ready-made answers, so we skip the slower database.">cache</dfn>. That is about 60 events/s x 50 followers = 3,000 small writes a second. Each list holds the newest 300 IDs (about 5 GB for 1M users). The feed service reads the list, fetches those event rows, and answers with a <dfn class="term" title="A bookmark for where the last page ended. The next request sends it back to get the page after it.">cursor</dfn>. Adding the same ID twice changes nothing, so retries are safe.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>What about projects with a million followers?</h4>
+            <p>One event would mean a million cache writes.</p>
+            <ol class="options">
+              <li><strong>Copy to everyone anyway.</strong> Simple, but one event floods the workers.</li>
+              <li class="pick"><strong>Skip copying for huge projects, merge them at read time.</strong><span class="pick-tag">Pick</span> Only a few readers pay.</li>
+              <li><strong>Cap the number of followers.</strong> Cheap, but it breaks the product.</li>
+            </ol>
+            <p>Above a threshold (say 10,000 followers, an assumption), workers skip the project. A user follows only a few such projects, so the feed service adds their newest events to the cached list while answering.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added the queue, workers, feed cache and the read-time merge for huge projects. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> routes by path. Writes and reads load machines differently, so the services scale separately. Workers read followers from the database <dfn class="term" title="A live copy of a database on another machine. It serves reads, and takes over if the main one dies.">replica</dfn>, which also takes over if the primary dies. If the cache loses a list, the feed service rebuilds it from the database, slower but correct. If the queue is down, POST /events answers 503.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-19-activity-feed-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final activity feed system. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 1215" role="img" aria-labelledby="2026-12-19-activity-feed-d2-t 2026-12-19-activity-feed-d2-d">
+                <title id="2026-12-19-activity-feed-d2-t">Final activity feed system</title>
+                <desc id="2026-12-19-activity-feed-d2-d">A client goes through an API gateway. POST events and PUT follows go to the event service, which saves rows in the database and queues the event. Fan-out workers pull the event, read the followers from the database and add the event id to each follower's list in the feed cache. GET feed goes to the feed service, which reads the list from the feed cache and fetches event rows from the database. Signs show what the queue, the cache and the database hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="490" width="75" height="60"/><text class="d-text" x="47" y="526" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M85 520H105"/><path class="d-arrow" d="M99 514L107 520L99 526Z"/><path class="d-arrow" d="M91 514L83 520L91 526Z"/>
+<g class="d-node" style="--i:1"><rect x="105" y="40" width="80" height="960"/><text class="d-text" x="145" y="500" text-anchor="middle">API</text><text class="d-text" x="145" y="518" text-anchor="middle">gateway</text><text class="d-item" x="113" y="546">- one door</text><text class="d-item" x="113" y="566">- by path</text></g>
+<path class="d-edge accent" style="--i:2" d="M185 100H300"/><path class="d-arrow accent" d="M294 94L302 100L294 106Z"/><path class="d-arrow accent" d="M191 94L183 100L191 106Z"/><text class="d-label" style="--i:2" x="242" y="88" text-anchor="middle">POST /events</text>
+<path class="d-edge" style="--i:3" d="M185 150H300"/><path class="d-arrow" d="M294 144L302 150L294 156Z"/><path class="d-arrow" d="M191 144L183 150L191 156Z"/><text class="d-label" style="--i:3" x="242" y="138" text-anchor="middle">PUT /follows</text>
+<g class="d-node cmd" style="--i:4"><rect x="300" y="60" width="170" height="160"/><text class="d-text" x="385" y="88" text-anchor="middle">Event</text><text class="d-text" x="385" y="106" text-anchor="middle">service</text><text class="d-item" x="312" y="134">- save follow rows</text><text class="d-item" x="312" y="154">- make a time-based id</text><text class="d-item" x="312" y="174">- save the event row</text><text class="d-item" x="312" y="194">- queue the event</text></g>
+<path class="d-edge accent" style="--i:5" d="M470 110H650"/><path class="d-arrow accent" d="M644 104L652 110L644 116Z"/><text class="d-label" style="--i:5" x="560" y="98" text-anchor="middle">1 save row</text>
+<path class="d-edge accent" style="--i:6" d="M385 220V280"/><path class="d-arrow accent" d="M379 272L385 280L391 272Z"/><text class="d-label" style="--i:6" x="395" y="255">2 queue</text>
+<g class="d-node furnace" style="--i:7"><rect x="300" y="280" width="170" height="60"/><text class="d-text" x="385" y="306" text-anchor="middle">Queue</text><text class="d-sub" x="385" y="326" text-anchor="middle">new events</text></g>
+<path class="d-line" style="--i:7" d="M470 310H490"/>
+<g class="d-note" style="--i:7"><rect x="490" y="265" width="150" height="90"/><text class="d-note-t" x="502" y="287">new event</text><text class="d-mono" x="502" y="309">event_id</text><text class="d-mono" x="502" y="327">project_id</text></g>
+<path class="d-edge accent" style="--i:8" d="M385 340V400"/><path class="d-arrow accent" d="M379 392L385 400L391 392Z"/><path class="d-arrow accent" d="M379 348L385 340L391 348Z"/><text class="d-label" style="--i:8" x="395" y="375">3 pull, ack</text>
+<g class="d-node furnace" style="--i:9"><rect x="300" y="400" width="170" height="160"/><text class="d-text" x="385" y="428" text-anchor="middle">Fan-out</text><text class="d-text" x="385" y="446" text-anchor="middle">workers</text><text class="d-item" x="312" y="474">- take one event</text><text class="d-item" x="312" y="494">- list its followers</text><text class="d-item" x="312" y="514">- add id to each feed</text><text class="d-item" x="312" y="534">- skip huge projects</text></g>
+<path class="d-edge" style="--i:10" d="M470 440H650"/><path class="d-arrow" d="M644 434L652 440L644 446Z"/><path class="d-arrow" d="M476 434L468 440L476 446Z"/><text class="d-label" style="--i:10" x="560" y="428" text-anchor="middle">4 followers</text>
+<path class="d-edge accent" style="--i:11" d="M385 560V620"/><path class="d-arrow accent" d="M379 612L385 620L391 612Z"/><text class="d-label" style="--i:11" x="395" y="595">5 add id</text>
+<g class="d-node gem" style="--i:12"><rect x="300" y="620" width="170" height="90"/><text class="d-text" x="385" y="648" text-anchor="middle">Feed cache</text><text class="d-item" x="312" y="676">- one list per user</text><text class="d-item" x="312" y="696">- newest ids first</text></g>
+<path class="d-line" style="--i:12" d="M470 665H490"/>
+<g class="d-note" style="--i:12"><rect x="490" y="620" width="150" height="120"/><text class="d-note-t" x="502" y="642">feed:{user}</text><text class="d-mono" x="502" y="664">sorted set of ids</text><text class="d-mono" x="502" y="682">score = event id</text><text class="d-mono" x="502" y="700">keep newest 300</text><text class="d-mono" x="502" y="718">TTL 7 idle days</text></g>
+<path class="d-edge" style="--i:13" d="M385 800V710"/><path class="d-arrow" d="M379 718L385 710L391 718Z"/><path class="d-arrow" d="M379 792L385 800L391 792Z"/><text class="d-label" style="--i:13" x="395" y="775">6 check first</text>
+<path class="d-edge" style="--i:14" d="M185 850H300"/><path class="d-arrow" d="M294 844L302 850L294 856Z"/><path class="d-arrow" d="M191 844L183 850L191 856Z"/><text class="d-label" style="--i:14" x="242" y="838" text-anchor="middle">GET /feed</text>
+<g class="d-node cmd" style="--i:15"><rect x="300" y="800" width="170" height="190"/><text class="d-text" x="385" y="828" text-anchor="middle">Feed</text><text class="d-text" x="385" y="846" text-anchor="middle">service</text><text class="d-item" x="312" y="874">- check the cache first</text><text class="d-item" x="312" y="894">- fetch the event rows</text><text class="d-item" x="312" y="914">- merge huge projects</text><text class="d-item" x="312" y="934">- rebuild list on a miss</text><text class="d-item" x="312" y="954">- return 20 + a cursor</text></g>
+<path class="d-edge" style="--i:16" d="M470 850H650"/><path class="d-arrow" d="M644 844L652 850L644 856Z"/><path class="d-arrow" d="M476 844L468 850L476 856Z"/><text class="d-label" style="--i:16" x="560" y="838" text-anchor="middle">7 event rows</text>
+<g class="d-node chest" style="--i:17"><rect x="650" y="60" width="100" height="940"/><text class="d-text" x="700" y="88" text-anchor="middle">Database</text><text class="d-item" x="658" y="136">- primary:</text><text class="d-item" x="658" y="156">  new events</text><text class="d-item" x="658" y="176">- replica:</text><text class="d-item" x="658" y="196">  feed reads</text></g>
+<path class="d-line" style="--i:17" d="M700 1000V1020"/>
+<g class="d-note" style="--i:17"><rect x="560" y="1020" width="190" height="175"/><text class="d-note-t" x="572" y="1042">events</text><text class="d-mono" x="572" y="1064">event_id  PK</text><text class="d-mono" x="572" y="1082">project_id, type</text><text class="d-mono" x="572" y="1100">text, created_at</text><text class="d-note-t" x="572" y="1132">follows</text><text class="d-mono" x="572" y="1154">user_id+project_id PK</text><text class="d-mono" x="572" y="1172">index: project_id</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.45;1" calcMode="linear" path="M85 520H145V100H385V620"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.43;.45;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M85 520H145V850H385V710"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = a new event: saved, queued, then copied by workers into each follower's list. Cyan = opening the feed: the list is read from the cache, and the event rows come from the database.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>A catch-up job that re-queues events saved but never copied after a crash.</li>
+              <li>Push new events to open pages over a WebSocket.</li>
+              <li>Split the database by project_id when one machine is not enough.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-19-activity-feed-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>What happens when someone unfollows?</dt><dd>Old copies age out; check follows at read time to hide them sooner.</dd></div>
+            <div><dt>What if the cache loses a user's list?</dt><dd>Rebuild it from follows and events. Slower once, but correct.</dd></div>
+            <div><dt>Why a cursor and not page numbers?</dt><dd>New events shift page numbers and cause repeats. An event ID never moves.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Copying every event to every follower, with no plan for huge projects.</li>
+            <li>Paging with OFFSET, which repeats items and gets slower on deep pages.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Start with the simple merge, then say why it gets slow.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>All traffic numbers, the 300-ID list and the 10,000-follower threshold are assumptions. Merge on read is also a valid answer at small scale. A crash between saving and queuing can leave an event uncopied until the catch-up job.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/problem-breakdowns/fb-news-feed">Hello Interview, news feed breakdown</a>; <a href="https://redis.io/docs/latest/develop/data-types/sorted-sets/">Redis docs, sorted sets</a>; Alex Xu, <em>System Design Interview</em>, the news feed chapter. This is a common approach, not a claim about any product's internals.</p>
+      </div>
+    </article>
+
     <article class="entry" id="2026-12-18-report-export" data-topic="Report export" data-domain="Queues &amp; async jobs" data-date="2026-12-18" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
