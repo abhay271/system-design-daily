@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-20-shopping-cart"><time datetime="2026-12-20">2026-12-20</time><span>Shopping cart: cache each cart, read prices live from one place</span></a></li>
         <li><a href="#2026-12-19-activity-feed"><time datetime="2026-12-19">2026-12-19</time><span>Activity feed: copy each event into followers' lists, merge huge projects at read time</span></a></li>
         <li><a href="#2026-12-18-report-export"><time datetime="2026-12-18">2026-12-18</time><span>Report export: a queue and workers build the file, a signed link delivers it</span></a></li>
         <li><a href="#2026-12-17-live-chat-support"><time datetime="2026-12-17">2026-12-17</time><span>Live chat support: pub/sub reaches every server, a queue hands out agents</span></a></li>
@@ -481,6 +482,256 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-20-shopping-cart" data-topic="Shopping cart" data-domain="Read-heavy lookup" data-date="2026-12-20" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Read-heavy lookup</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-20">20 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design a shopping cart</h2>
+        <p class="lede">You put two T-shirts in your cart, close the app, and come back tomorrow. They are still there, at today's price. The cart badge shows on every page, so it is read far more often than it changes.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-20-shopping-cart-sec-functional">Features</a>
+          <a href="#2026-12-20-shopping-cart-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-20-shopping-cart-sec-entities">Entities</a>
+          <a href="#2026-12-20-shopping-cart-sec-api">API</a>
+          <a href="#2026-12-20-shopping-cart-sec-hld">Design</a>
+          <a href="#2026-12-20-shopping-cart-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-20-shopping-cart-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">5 terms used below</span></summary>
+          <dl>
+            <div><dt>Idempotent</dt><dd>Doing it twice has the same result as doing it once. "Set quantity to 2" is idempotent; "add one more" is not.</dd></div>
+            <div><dt>Cache</dt><dd>A fast memory store (such as Redis) that holds ready-made answers, so we skip the slower database.</dd></div>
+            <div><dt>TTL</dt><dd>Time to live: how long a cached entry is kept before it expires on its own.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It serves reads, and takes over if the main one dies.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-20-shopping-cart-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Add an item, or change its quantity.</li>
+            <li>Remove an item.</li>
+            <li>View my cart with current prices and a total.</li>
+          </ul>
+          <p class="out">Out of scope: checkout, payment, coupons, stock reservation, guest carts.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-20-shopping-cart-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Fast view.</strong> The cart is shown on almost every page.</li>
+            <li><strong>Never lose a cart.</strong> A vanished cart is a lost sale.</li>
+            <li><strong>Correct prices.</strong> Prices change, and the customer must never pay a stale one.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-20-shopping-cart-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Cart item:</strong> one user, one product, a quantity.</li>
+            <li><strong>Product:</strong> name and current price.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-20-shopping-cart-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method put">PUT</span><code>/cart/items/{product_id}</code></div>
+              <p>Set the quantity (1 to 10). It is <dfn class="term" title="Doing it twice has the same result as doing it once.">idempotent</dfn>, so a retry is harmless. The user comes from the auth token. 422 if the cart already has 50 items or the quantity is out of range.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "quantity": 2 }</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "product_id": "p_42",
+  "quantity": 2 }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method delete">DELETE</span><code>/cart/items/{product_id}</code></div>
+              <p>Remove the item. Removing one that is not there still answers 204.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 204 No Content</span><pre>(empty)</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/cart</code></div>
+              <p>The whole cart, priced now. A cart has at most 50 items, so no paging is needed.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "items": [ { "product_id": "p_42",
+    "name": "T-shirt", "quantity": 2,
+    "price": 499 } ],
+  "total": 998 }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-20-shopping-cart-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 1M shoppers a day. They change their cart about 1M times a day (about 12 a second) and view it about 20M times (about 230 a second). That is 20 reads for every write, and one database handles both, so no sharding yet. Requests go to identical app servers that keep no data, behind a load balancer.</p>
+            <h4>1. Add, change or remove</h4>
+            <p>The app server checks the limits, then upserts or deletes one row in cart_items. The primary key (user, product) means a repeat PUT overwrites the same row, so it can never hold the same product twice.</p>
+            <h4>2. View the cart</h4>
+            <p>Read the user's rows, look up each product's current price in the products table, add up the total. The cart stores only the product ID and the quantity, never a price.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: cart_items</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>user_id, product_id</td><td>text</td><td>primary key: all of a user's items</td></tr>
+                  <tr><td>quantity, updated_at</td><td>int, time</td><td>what the user wants</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: products</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>product_id</td><td>text</td><td>primary key</td></tr>
+                  <tr><td>name, price</td><td>text, int</td><td>price in the smallest unit (paise)</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple shopping cart. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 320" role="img" aria-labelledby="2026-12-20-shopping-cart-d1-t 2026-12-20-shopping-cart-d1-d">
+                <title id="2026-12-20-shopping-cart-d1-t">Simple shopping cart</title>
+                <desc id="2026-12-20-shopping-cart-d1-d">A client sends requests to an app server. The app server saves cart rows in a database and reads product prices from it. A sign shows the two tables.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="80" width="70" height="60"/><text class="d-text" x="45" y="116" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M80 110H180"/><path class="d-arrow" d="M174 104L182 110L174 116Z"/><path class="d-arrow" d="M86 104L78 110L86 116Z"/><text class="d-label" style="--i:1" x="130" y="98" text-anchor="middle">1 PUT/GET</text>
+<g class="d-node cmd" style="--i:2"><rect x="180" y="55" width="190" height="110"/><text class="d-text" x="275" y="83" text-anchor="middle">App server</text><text class="d-item" x="192" y="108">- save or remove a row</text><text class="d-item" x="192" y="128">- read the cart rows</text><text class="d-item" x="192" y="148">- look up prices, total</text></g>
+<path class="d-edge" style="--i:3" d="M370 110H470"/><path class="d-arrow" d="M464 104L472 110L464 116Z"/><path class="d-arrow" d="M376 104L368 110L376 116Z"/><text class="d-label" style="--i:3" x="420" y="98" text-anchor="middle">2 save, read</text>
+<g class="d-node chest" style="--i:4"><rect x="470" y="80" width="150" height="60"/><text class="d-text" x="545" y="116" text-anchor="middle">Database</text></g>
+<path class="d-line" style="--i:4" d="M545 140V165"/>
+<g class="d-note" style="--i:4"><rect x="450" y="165" width="190" height="140"/><text class="d-note-t" x="462" y="187">cart_items</text><text class="d-mono" x="462" y="209">user_id+product_id PK</text><text class="d-mono" x="462" y="227">quantity</text><text class="d-note-t" x="462" y="257">products</text><text class="d-mono" x="462" y="279">product_id  PK</text><text class="d-mono" x="462" y="297">name, price</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.5;1" calcMode="linear" path="M80 110H470"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.48;.5;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = a request: the app server saves cart rows, or reads them with the prices.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why keep the price out of the cart?</strong> A price saved last week may be wrong today. Storing only the product ID means the price is always read fresh from one place.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-20-shopping-cart-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we keep the cart view fast?</h4>
+            <p>At 230 views a second, hitting the database each time is wasteful, since most carts have not changed.</p>
+            <ol class="options">
+              <li><strong>Read the database every time.</strong> Simplest, but the database does the same work again and again.</li>
+              <li class="pick"><strong>Cache each cart, check it first.</strong><span class="pick-tag">Pick</span> Most views never touch the database.</li>
+              <li><strong>Keep carts only in the cache.</strong> Fastest, but a cache restart loses carts.</li>
+            </ol>
+            <p>The service checks a <dfn class="term" title="A fast memory store (such as Redis) that holds ready-made answers, so we skip the slower database.">cache</dfn> first. The key is cart:{user}, the value is a map of product to quantity, and the <dfn class="term" title="Time to live: how long a cached entry is kept before it expires on its own.">TTL</dfn> is 1 hour. On a miss it reads the rows and fills the cache. Every change saves to the database first, then deletes the cached cart, so the next view rebuilds it and a reader never sees a stale cart. The database stays the source of truth, which also answers "never lose a cart".</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we always show the right price?</h4>
+            <p>Prices change, and a cart can sit for days.</p>
+            <ol class="options">
+              <li><strong>Store the price in the cart row.</strong> Easy, but it goes stale.</li>
+              <li><strong>Trust the price the client sends.</strong> Never: anyone can edit a request.</li>
+              <li class="pick"><strong>Look up the price at view time.</strong><span class="pick-tag">Pick</span> One source of truth, always current.</li>
+            </ol>
+            <p>A separate product service answers price lookups for the cart view. It checks its own price cache (product -> name and price, TTL 5 minutes) before the products table. Five minutes of lag is fine for a display; the checkout step must re-read the live price.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added the cart cache and the product service with its price cache. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> routes by path. Views outnumber changes about 20 to 1, so the view service is separate and can be run and scaled on its own. The database has a <dfn class="term" title="A live copy of a database on another machine. It serves reads, and takes over if the main one dies.">replica</dfn> that serves reads and takes over if the primary dies. If a cache is down, services read the database instead: slower, but correct.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-20-shopping-cart-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final shopping cart system. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 970" role="img" aria-labelledby="2026-12-20-shopping-cart-d2-t 2026-12-20-shopping-cart-d2-d">
+                <title id="2026-12-20-shopping-cart-d2-t">Final shopping cart system</title>
+                <desc id="2026-12-20-shopping-cart-d2-d">A client goes through an API gateway. PUT and DELETE go to the cart write service, which saves rows in the database and clears the cart cache. GET cart goes to the cart view service, which checks the cart cache, reads rows from the database on a miss, and asks the product service for prices. The product service checks the price cache, then the products table. Signs show what each cache and the database hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="360" width="75" height="60"/><text class="d-text" x="47" y="396" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M85 390H105"/><path class="d-arrow" d="M99 384L107 390L99 396Z"/><path class="d-arrow" d="M91 384L83 390L91 396Z"/>
+<g class="d-node" style="--i:1"><rect x="105" y="40" width="80" height="700"/><text class="d-text" x="145" y="370" text-anchor="middle">API</text><text class="d-text" x="145" y="388" text-anchor="middle">gateway</text><text class="d-item" x="113" y="416">- one door</text><text class="d-item" x="113" y="436">- by path</text></g>
+<path class="d-edge accent" style="--i:2" d="M185 100H300"/><path class="d-arrow accent" d="M294 94L302 100L294 106Z"/><path class="d-arrow accent" d="M191 94L183 100L191 106Z"/><text class="d-label" style="--i:2" x="242" y="88" text-anchor="middle">PUT, DELETE</text>
+<g class="d-node cmd" style="--i:3"><rect x="300" y="60" width="170" height="140"/><text class="d-text" x="385" y="88" text-anchor="middle">Cart write</text><text class="d-text" x="385" y="106" text-anchor="middle">service</text><text class="d-item" x="312" y="134">- check item limit</text><text class="d-item" x="312" y="154">- save or delete row</text><text class="d-item" x="312" y="174">- clear cached cart</text></g>
+<path class="d-edge accent" style="--i:4" d="M470 110H650"/><path class="d-arrow accent" d="M644 104L652 110L644 116Z"/><text class="d-label" style="--i:4" x="560" y="98" text-anchor="middle">1 save row</text>
+<path class="d-edge accent" style="--i:5" d="M385 200V250"/><path class="d-arrow accent" d="M379 242L385 250L391 242Z"/><text class="d-label" style="--i:5" x="395" y="230">2 clear</text>
+<g class="d-node gem" style="--i:6"><rect x="300" y="250" width="170" height="90"/><text class="d-text" x="385" y="278" text-anchor="middle">Cart cache</text><text class="d-item" x="312" y="306">- one map per user</text><text class="d-item" x="312" y="326">- product to quantity</text></g>
+<path class="d-line" style="--i:6" d="M470 295H490"/>
+<g class="d-note" style="--i:6"><rect x="490" y="250" width="150" height="120"/><text class="d-note-t" x="502" y="272">cart:{user}</text><text class="d-mono" x="502" y="294">product -> qty</text><text class="d-mono" x="502" y="312">TTL 1 hour</text><text class="d-mono" x="502" y="330">cleared on write</text></g>
+<path class="d-edge" style="--i:7" d="M385 400V340"/><path class="d-arrow" d="M379 348L385 340L391 348Z"/><path class="d-arrow" d="M379 392L385 400L391 392Z"/><text class="d-label" style="--i:7" x="395" y="375">3 check first</text>
+<path class="d-edge" style="--i:8" d="M185 450H300"/><path class="d-arrow" d="M294 444L302 450L294 456Z"/><path class="d-arrow" d="M191 444L183 450L191 456Z"/><text class="d-label" style="--i:8" x="242" y="438" text-anchor="middle">GET /cart</text>
+<g class="d-node cmd" style="--i:9"><rect x="300" y="400" width="170" height="170"/><text class="d-text" x="385" y="428" text-anchor="middle">Cart view</text><text class="d-text" x="385" y="446" text-anchor="middle">service</text><text class="d-item" x="312" y="474">- check cache first</text><text class="d-item" x="312" y="494">- read rows on a miss</text><text class="d-item" x="312" y="514">- ask for live prices</text><text class="d-item" x="312" y="534">- add up the total</text></g>
+<path class="d-edge" style="--i:10" d="M470 450H650"/><path class="d-arrow" d="M644 444L652 450L644 456Z"/><path class="d-arrow" d="M476 444L468 450L476 456Z"/><text class="d-label" style="--i:10" x="560" y="438" text-anchor="middle">4 on miss</text>
+<path class="d-edge" style="--i:11" d="M385 570V640"/><path class="d-arrow" d="M379 632L385 640L391 632Z"/><path class="d-arrow" d="M379 578L385 570L391 578Z"/><text class="d-label" style="--i:11" x="395" y="612">5 prices</text>
+<g class="d-node cmd" style="--i:12"><rect x="300" y="640" width="170" height="110"/><text class="d-text" x="385" y="668" text-anchor="middle">Product</text><text class="d-text" x="385" y="686" text-anchor="middle">service</text><text class="d-item" x="312" y="714">- price cache first</text><text class="d-item" x="312" y="734">- else products table</text></g>
+<path class="d-edge" style="--i:13" d="M470 690H650"/><path class="d-arrow" d="M644 684L652 690L644 696Z"/><path class="d-arrow" d="M476 684L468 690L476 696Z"/><text class="d-label" style="--i:13" x="560" y="678" text-anchor="middle">7 on miss</text>
+<path class="d-edge" style="--i:14" d="M385 750V800"/><path class="d-arrow" d="M379 792L385 800L391 792Z"/><path class="d-arrow" d="M379 758L385 750L391 758Z"/><text class="d-label" style="--i:14" x="395" y="782">6 check first</text>
+<g class="d-node gem" style="--i:15"><rect x="300" y="800" width="170" height="80"/><text class="d-text" x="385" y="828" text-anchor="middle">Price cache</text><text class="d-item" x="312" y="856">- product to price</text></g>
+<path class="d-line" style="--i:15" d="M300 840H285"/>
+<g class="d-note" style="--i:15"><rect x="95" y="800" width="190" height="100"/><text class="d-note-t" x="107" y="822">price:{product}</text><text class="d-mono" x="107" y="844">name, price</text><text class="d-mono" x="107" y="862">TTL 5 minutes</text></g>
+<g class="d-node chest" style="--i:16"><rect x="650" y="60" width="100" height="700"/><text class="d-text" x="700" y="88" text-anchor="middle">Database</text><text class="d-item" x="658" y="136">- primary:</text><text class="d-item" x="658" y="156">  saves rows</text><text class="d-item" x="658" y="176">- replica:</text><text class="d-item" x="658" y="196">  serves reads</text></g>
+<path class="d-line" style="--i:16" d="M700 760V780"/>
+<g class="d-note" style="--i:16"><rect x="560" y="780" width="190" height="170"/><text class="d-note-t" x="572" y="802">cart_items</text><text class="d-mono" x="572" y="824">user_id+product_id PK</text><text class="d-mono" x="572" y="842">quantity, updated_at</text><text class="d-note-t" x="572" y="874">products</text><text class="d-mono" x="572" y="896">product_id  PK</text><text class="d-mono" x="572" y="914">name, price</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.45;1" calcMode="linear" path="M85 390H145V100H385V250"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.43;.45;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M85 390H145V450H385V340"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = a change: the row is saved, then the cached cart is cleared. Cyan = viewing: the cart cache is checked first, and on a miss the rows and live prices are read.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Guest carts keyed by a cookie, merged into the user's cart on login.</li>
+              <li>Split cart_items by user_id when one database is not enough.</li>
+              <li>Remove carts untouched for 90 days with a background job.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-20-shopping-cart-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>What if the price changes while the item is in the cart?</dt><dd>The next view shows the new price, and checkout charges the live price.</dd></div>
+            <div><dt>What if two tabs change the same item?</dt><dd>Last write wins. PUT sets the quantity, so the row is never corrupted.</dd></div>
+            <div><dt>What about an out-of-stock item?</dt><dd>Show a warning in the cart, but check stock for real at checkout.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Saving the price in the cart, or trusting a price sent by the client.</li>
+            <li>Keeping carts only in a cache, so a restart loses them.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Say out loud that the cart is a "soft" intention and checkout is where money and stock become exact.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>The traffic numbers, 50-item limit, 1-hour and 5-minute TTLs are assumptions. Some designs keep the cart only in a cache like Redis with a long TTL; this one keeps the database as the source of truth.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://oneuptime.com/blog/post/2026-03-31-redis-how-to-design-a-shopping-cart-using-redis-in-a-system-design/view">OneUptime, shopping cart with Redis</a>; <a href="https://redis.io/docs/latest/develop/data-types/hashes/">Redis docs, hashes</a>; <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>. This is a common approach, not a claim about any shop's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-19-activity-feed" data-topic="Activity feed" data-domain="Feeds" data-date="2026-12-19" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
