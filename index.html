@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-21-error-tracking"><time datetime="2026-12-21">2026-12-21</time><span>Error tracker: a queue absorbs spikes, a fingerprint groups the same crash</span></a></li>
         <li><a href="#2026-12-20-shopping-cart"><time datetime="2026-12-20">2026-12-20</time><span>Shopping cart: cache each cart, read prices live from one place</span></a></li>
         <li><a href="#2026-12-19-activity-feed"><time datetime="2026-12-19">2026-12-19</time><span>Activity feed: copy each event into followers' lists, merge huge projects at read time</span></a></li>
         <li><a href="#2026-12-18-report-export"><time datetime="2026-12-18">2026-12-18</time><span>Report export: a queue and workers build the file, a signed link delivers it</span></a></li>
@@ -482,6 +483,268 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-21-error-tracking" data-topic="Error tracking" data-domain="Write-heavy logging" data-date="2026-12-21" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Write-heavy logging</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-21">21 Dec 2026</time>
+          <span class="read"><span class="read-time">5</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design an error tracker</h2>
+        <p class="lede">Your app crashes and sends a small report to a server. The developer later sees one line: "NullPointerException in CheckoutScreen, seen 8,412 times". Millions of reports arrive, and one bad release can send them all at once.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-21-error-tracking-sec-functional">Features</a>
+          <a href="#2026-12-21-error-tracking-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-21-error-tracking-sec-entities">Entities</a>
+          <a href="#2026-12-21-error-tracking-sec-api">API</a>
+          <a href="#2026-12-21-error-tracking-sec-hld">Design</a>
+          <a href="#2026-12-21-error-tracking-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-21-error-tracking-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">8 terms used below</span></summary>
+          <dl>
+            <div><dt>Stack trace</dt><dd>The list of functions that were running when the crash happened, from the crash point back to the start.</dd></div>
+            <div><dt>Fingerprint</dt><dd>A short hash that is the same for the same bug, so reports of it can be grouped.</dd></div>
+            <div><dt>Queue</dt><dd>A line of messages waiting for their turn. The sender drops a message in and moves on.</dd></div>
+            <div><dt>Worker</dt><dd>A background program that takes messages off a queue and does the slow work.</dd></div>
+            <div><dt>Cache</dt><dd>A fast memory store (such as Redis) that holds ready-made answers, so we skip the slower database.</dd></div>
+            <div><dt>TTL</dt><dd>Time to live: how long a cached entry is kept before it expires on its own.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It serves reads, and takes over if the main one dies.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-21-error-tracking-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>An app sends a crash report: type, message, <dfn class="term" title="The list of functions that were running when the crash happened.">stack trace</dfn> and app version.</li>
+            <li>See a list of issues: each bug once, with a count and last-seen time.</li>
+            <li>Open an issue to see its recent reports.</li>
+          </ul>
+          <p class="out">Out of scope: alerts and emails, readable traces from minified code, login and billing, charts.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-21-error-tracking-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Never lose a report.</strong> Crashes are what the developer needs to learn about, even in a spike.</li>
+            <li><strong>One bug, one issue.</strong> 8,000 identical rows is useless.</li>
+            <li><strong>Fast issue list.</strong> Developers open it during an outage.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-21-error-tracking-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Issue:</strong> one distinct bug, with its fingerprint, count and last-seen time.</li>
+            <li><strong>Report:</strong> one crash that happened, with its stack trace and app version.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-21-error-tracking-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/projects/{project_id}/events</code></div>
+              <p>Apps have no login, so they send a project key in a header. We answer 202 because the report is handled later. 401 for a bad key, 413 above 100 KB, 429 with a Retry-After header if the project sends too much.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "type": "NullPointerException",
+  "message": "cart is null",
+  "stacktrace": [ { "function": "CheckoutScreen.pay",
+    "file": "Checkout.kt", "line": 42 } ],
+  "app_version": "3.1.0" }</pre></div>
+                <div><span class="io-l">Response 202 Accepted</span><pre>{ "event_id": "01J8Z3K4" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/projects/{project_id}/issues?cursor=</code></div>
+              <p>One page of issues, latest first. The developer comes from the auth token.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "issues": [ { "issue_id": "i_9",
+    "title": "NullPointerException",
+    "count": 8412,
+    "last_seen": "2026-12-21T01:02:00Z" } ],
+  "next_cursor": "c_2" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/issues/{issue_id}/events?cursor=</code></div>
+              <p>That issue's reports, newest first.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "events": [ { "event_id": "01J8Z3K4",
+    "app_version": "3.1.0",
+    "stacktrace": [ ... ] } ],
+  "next_cursor": "c_7" }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-21-error-tracking-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 50M reports a day: about 600 a second, or 6,000 in a 10x spike. One database handles the average; the spike is the real problem. Requests go to identical app servers that keep no data, behind a load balancer.</p>
+            <h4>1. Receive a report</h4>
+            <p>The app server checks the key and size, then gives the report a unique event_id: a time-sortable ID (ULID-style) made by the server, so newer reports sort later.</p>
+            <h4>2. Group into issues</h4>
+            <p>Hash the error type and top function names into a <dfn class="term" title="A short hash that is the same for the same bug, so reports of it can be grouped.">fingerprint</dfn>. Find the issue with that fingerprint, or create it, add 1 to its count and save the report under it.</p>
+            <h4>3. Show issues and reports</h4>
+            <p>Issues are read by project, latest first. Reports are read by issue, newest first.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: issues</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>issue_id</td><td>text</td><td>primary key</td></tr>
+                  <tr><td>project_id, fingerprint</td><td>text</td><td>unique index: find or create</td></tr>
+                  <tr><td>count, first_seen, last_seen</td><td>int, time</td><td>index (project_id, last_seen) for the list</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: events</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>issue_id, event_id</td><td>text</td><td>primary key: all reports of an issue, in time order</td></tr>
+                  <tr><td>payload, created_at</td><td>json, time</td><td>the stack trace and app version</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple error tracker. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 320" role="img" aria-labelledby="2026-12-21-error-tracking-d1-t 2026-12-21-error-tracking-d1-d">
+                <title id="2026-12-21-error-tracking-d1-t">Simple error tracker</title>
+                <desc id="2026-12-21-error-tracking-d1-d">A client sends reports to an app server. The app server groups each report by fingerprint and saves issues and reports in a database. A sign shows the two tables.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="80" width="70" height="60"/><text class="d-text" x="45" y="116" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M80 110H180"/><path class="d-arrow" d="M174 104L182 110L174 116Z"/><path class="d-arrow" d="M86 104L78 110L86 116Z"/><text class="d-label" style="--i:1" x="130" y="98" text-anchor="middle">1 POST/GET</text>
+<g class="d-node cmd" style="--i:2"><rect x="180" y="55" width="190" height="110"/><text class="d-text" x="275" y="83" text-anchor="middle">App server</text><text class="d-item" x="192" y="108">- make the fingerprint</text><text class="d-item" x="192" y="128">- find or add the issue</text><text class="d-item" x="192" y="148">- count it, save report</text></g>
+<path class="d-edge" style="--i:3" d="M370 110H470"/><path class="d-arrow" d="M464 104L472 110L464 116Z"/><path class="d-arrow" d="M376 104L368 110L376 116Z"/><text class="d-label" style="--i:3" x="420" y="98" text-anchor="middle">2 save, read</text>
+<g class="d-node chest" style="--i:4"><rect x="470" y="80" width="150" height="60"/><text class="d-text" x="545" y="116" text-anchor="middle">Database</text></g>
+<path class="d-line" style="--i:4" d="M545 140V165"/>
+<g class="d-note" style="--i:4"><rect x="450" y="165" width="190" height="140"/><text class="d-note-t" x="462" y="187">issues</text><text class="d-mono" x="462" y="209">issue_id  PK</text><text class="d-mono" x="462" y="227">project_id+fingerprint</text><text class="d-note-t" x="462" y="257">events</text><text class="d-mono" x="462" y="279">issue_id+event_id  PK</text><text class="d-mono" x="462" y="297">payload</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.5;1" calcMode="linear" path="M80 110H470"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.48;.5;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = a report: the app server groups it and saves the issue and the report.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why hash the stack and not the message?</strong> Messages hold names, IDs and times, so one bug would look new every time. Line numbers are left out too, so a new release does not split old issues.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-21-error-tracking-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we survive a spike without losing reports?</h4>
+            <p>A bad release sends 6,000 reports a second at a database comfortable with 600.</p>
+            <ol class="options">
+              <li><strong>Write straight to the database.</strong> Simple, but a spike makes writes time out.</li>
+              <li class="pick"><strong>Put each report on a <dfn class="term" title="A line of messages waiting for their turn. The sender drops a message in and moves on.">queue</dfn> for <dfn class="term" title="A background program that takes messages off a queue and does the slow work.">workers</dfn>.</strong><span class="pick-tag">Pick</span> The queue soaks up the burst and workers drain it at a steady pace.</li>
+              <li><strong>Drop reports when busy.</strong> Protects the database, but throws away the data we want.</li>
+            </ol>
+            <p>Ingest checks the key and size, counts the project's reports in a <dfn class="term" title="A fast memory store (such as Redis) that holds ready-made answers, so we skip the slower database.">cache</dfn>, queues the report and answers 202. The counter has a <dfn class="term" title="Time to live: how long a cached entry is kept before it expires on its own.">TTL</dfn> of 60 seconds. Above 1,000 a minute the answer is 429, so one noisy app cannot starve the rest. The queue keeps messages on disk, copied to other machines. If it is down, ingest answers 503 and the app keeps the report and retries later. A report can be delivered twice, so saving the same event_id again is ignored, and the count rises only when the row is new.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we group the same crash into one issue?</h4>
+            <p>Two workers must never create the same issue twice.</p>
+            <ol class="options">
+              <li><strong>Group by the message.</strong> Easy, but one bug splits into many.</li>
+              <li class="pick"><strong>Fingerprint of type and top functions.</strong><span class="pick-tag">Pick</span> The same bug always gives the same hash.</li>
+              <li><strong>Compare reports with similarity scoring.</strong> Flexible, but heavy.</li>
+            </ol>
+            <p>The worker checks the cache first: fp:{project}:{hash} maps to an issue_id, with a TTL of 1 hour. Nothing needs clearing: a fingerprint never changes its issue. On a miss it asks the database. If two workers race to create the issue, the unique index makes one fail and read the winner's row. "count = count + 1" is one atomic statement, so the count stays exact.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added the queue, the workers and the cache. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> routes by path. Bursts of reports never slow the page developers use, so ingest and the issue service are separate. The database has a <dfn class="term" title="A live copy of a database on another machine. It serves reads, and takes over if the main one dies.">replica</dfn> that serves reads. If the cache is down, ingest lets reports through uncounted and workers ask the database: slower, but correct.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-21-error-tracking-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final error tracker. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 920" role="img" aria-labelledby="2026-12-21-error-tracking-d2-t 2026-12-21-error-tracking-d2-d">
+                <title id="2026-12-21-error-tracking-d2-t">Final error tracker</title>
+                <desc id="2026-12-21-error-tracking-d2-d">A client goes through an API gateway. POST events go to the ingest service, which counts reports per project in the cache and puts each report on a queue. A report worker takes reports off the queue, checks the cache for a known fingerprint, and saves the issue and report in the database. GET issues goes to the issue service, which reads from the database. Signs show what the cache, queue and database hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="440" width="75" height="60"/><text class="d-text" x="47" y="476" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M85 470H105"/><path class="d-arrow" d="M99 464L107 470L99 476Z"/><path class="d-arrow" d="M91 464L83 470L91 476Z"/>
+<g class="d-node" style="--i:1"><rect x="105" y="40" width="80" height="860"/><text class="d-text" x="145" y="450" text-anchor="middle">API</text><text class="d-text" x="145" y="468" text-anchor="middle">gateway</text><text class="d-item" x="113" y="496">- one door</text><text class="d-item" x="113" y="516">- by path</text></g>
+<path class="d-edge accent" style="--i:2" d="M185 110H300"/><path class="d-arrow accent" d="M294 104L302 110L294 116Z"/><path class="d-arrow accent" d="M191 104L183 110L191 116Z"/><text class="d-label" style="--i:2" x="242" y="98" text-anchor="middle">POST /events</text>
+<g class="d-node cmd" style="--i:3"><rect x="300" y="60" width="170" height="140"/><text class="d-text" x="385" y="88" text-anchor="middle">Ingest</text><text class="d-text" x="385" y="106" text-anchor="middle">service</text><text class="d-item" x="312" y="134">- check key and size</text><text class="d-item" x="312" y="154">- count per project</text><text class="d-item" x="312" y="174">- queue it, answer 202</text></g>
+<path class="d-edge" style="--i:4" d="M385 200V260"/><path class="d-arrow" d="M379 252L385 260L391 252Z"/><path class="d-arrow" d="M379 208L385 200L391 208Z"/><text class="d-label" style="--i:4" x="395" y="235">1 count</text>
+<g class="d-node gem" style="--i:5"><rect x="300" y="260" width="170" height="90"/><text class="d-text" x="385" y="288" text-anchor="middle">Cache</text><text class="d-item" x="312" y="316">- rate counters</text><text class="d-item" x="312" y="336">- crash to issue id</text></g>
+<path class="d-line" style="--i:5" d="M470 305H490"/>
+<g class="d-note" style="--i:5"><rect x="490" y="260" width="150" height="150"/><text class="d-note-t" x="502" y="282">rate counter</text><text class="d-mono" x="502" y="304">rl:{project}:{min}</text><text class="d-mono" x="502" y="322">count, TTL 60 s</text><text class="d-note-t" x="502" y="352">known crash</text><text class="d-mono" x="502" y="374">fp:{project}:{hash}</text><text class="d-mono" x="502" y="392">issue id, TTL 1 h</text></g>
+<path class="d-edge accent" style="--i:6" d="M470 110H650"/><path class="d-arrow accent" d="M644 104L652 110L644 116Z"/><text class="d-label" style="--i:6" x="560" y="98" text-anchor="middle">2 queue it</text>
+<g class="d-node furnace" style="--i:7"><rect x="650" y="60" width="100" height="460"/><text class="d-text" x="700" y="88" text-anchor="middle">Queue</text><text class="d-item" x="658" y="136">- reports</text><text class="d-item" x="658" y="156">  wait here</text><text class="d-item" x="658" y="176">- kept on</text><text class="d-item" x="658" y="196">  disk, copied</text></g>
+<path class="d-line" style="--i:7" d="M700 520V540"/>
+<g class="d-note" style="--i:7"><rect x="560" y="540" width="190" height="100"/><text class="d-note-t" x="572" y="562">report message</text><text class="d-mono" x="572" y="584">event_id (ULID)</text><text class="d-mono" x="572" y="602">project_id</text><text class="d-mono" x="572" y="620">payload, received_at</text></g>
+<path class="d-edge accent" style="--i:8" d="M650 480H470"/><path class="d-arrow accent" d="M476 474L468 480L476 486Z"/><text class="d-label" style="--i:8" x="560" y="468" text-anchor="middle">3 take one</text>
+<path class="d-edge" style="--i:9" d="M385 410V350"/><path class="d-arrow" d="M379 358L385 350L391 358Z"/><path class="d-arrow" d="M379 402L385 410L391 402Z"/><text class="d-label" style="--i:9" x="395" y="385">4 known?</text>
+<g class="d-node furnace" style="--i:10"><rect x="300" y="410" width="170" height="140"/><text class="d-text" x="385" y="438" text-anchor="middle">Report</text><text class="d-text" x="385" y="456" text-anchor="middle">worker</text><text class="d-item" x="312" y="484">- make the fingerprint</text><text class="d-item" x="312" y="504">- find or add issue</text><text class="d-item" x="312" y="524">- count it, save report</text></g>
+<path class="d-edge accent" style="--i:11" d="M385 550V620"/><path class="d-arrow accent" d="M379 612L385 620L391 612Z"/><text class="d-label" style="--i:11" x="395" y="590">5 save</text>
+<g class="d-node chest" style="--i:12"><rect x="300" y="620" width="170" height="90"/><text class="d-text" x="385" y="648" text-anchor="middle">Database</text><text class="d-item" x="312" y="676">- primary: saves</text><text class="d-item" x="312" y="696">- replica: reads</text></g>
+<path class="d-line" style="--i:12" d="M470 690H490"/>
+<g class="d-note" style="--i:12"><rect x="490" y="660" width="190" height="170"/><text class="d-note-t" x="502" y="682">issues</text><text class="d-mono" x="502" y="704">issue_id  PK</text><text class="d-mono" x="502" y="722">project_id+fingerprint</text><text class="d-mono" x="502" y="740">count, last_seen</text><text class="d-note-t" x="502" y="770">events</text><text class="d-mono" x="502" y="792">issue_id+event_id  PK</text><text class="d-mono" x="502" y="810">payload, created_at</text></g>
+<path class="d-edge" style="--i:13" d="M385 780V710"/><path class="d-arrow" d="M379 718L385 710L391 718Z"/><path class="d-arrow" d="M379 772L385 780L391 772Z"/><text class="d-label" style="--i:13" x="395" y="750">6 read</text>
+<path class="d-edge" style="--i:14" d="M185 835H300"/><path class="d-arrow" d="M294 829L302 835L294 841Z"/><path class="d-arrow" d="M191 829L183 835L191 841Z"/><text class="d-label" style="--i:14" x="242" y="823" text-anchor="middle">GET /issues</text>
+<g class="d-node cmd" style="--i:15"><rect x="300" y="780" width="170" height="110"/><text class="d-text" x="385" y="808" text-anchor="middle">Issue</text><text class="d-text" x="385" y="826" text-anchor="middle">service</text><text class="d-item" x="312" y="854">- issues, newest first</text><text class="d-item" x="312" y="874">- one issue's reports</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.45;1" calcMode="linear" path="M85 470H145V110H650V480H385V620"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.43;.45;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M85 470H145V835H385V710"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = a report: counted, queued, picked up by a worker, grouped and saved. Cyan = a developer reading issues from the replica.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>For a very hot issue, workers add up counts in memory and write once a second.</li>
+              <li>Move reports older than 30 days to cheap file storage.</li>
+              <li>Split the queue and events by project when one is not enough.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-21-error-tracking-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>What if a new release changes line numbers?</dt><dd>The fingerprint ignores line numbers, so existing issues keep matching.</dd></div>
+            <div><dt>How do you stop one app flooding you?</dt><dd>A per-project counter, then 429 with Retry-After.</dd></div>
+            <div><dt>Why answer before the report is saved?</dt><dd>The app is crashing already, so never make it wait.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Writing every report straight to the database.</li>
+            <li>Grouping by the full message, which splits one bug into thousands of issues.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>The issue list can be seconds behind, but a lost report cannot be brought back.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>Traffic, limits and TTLs are assumptions. Real tools let users customise fingerprint rules.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://docs.sentry.io/concepts/data-management/event-grouping/">Sentry docs, event grouping</a>; <a href="https://kafka.apache.org/documentation/#intro_concepts_and_terms">Apache Kafka docs, concepts</a>; <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>. This is a common approach, not a claim about any company's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-20-shopping-cart" data-topic="Shopping cart" data-domain="Read-heavy lookup" data-date="2026-12-20" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
