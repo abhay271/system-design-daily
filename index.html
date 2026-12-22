@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-22-shared-todo-list"><time datetime="2026-12-22">2026-12-22</time><span>Shared to-do list: pub/sub carries changes between servers, a version check stops lost edits</span></a></li>
         <li><a href="#2026-12-21-error-tracking"><time datetime="2026-12-21">2026-12-21</time><span>Error tracker: a queue absorbs spikes, a fingerprint groups the same crash</span></a></li>
         <li><a href="#2026-12-20-shopping-cart"><time datetime="2026-12-20">2026-12-20</time><span>Shopping cart: cache each cart, read prices live from one place</span></a></li>
         <li><a href="#2026-12-19-activity-feed"><time datetime="2026-12-19">2026-12-19</time><span>Activity feed: copy each event into followers' lists, merge huge projects at read time</span></a></li>
@@ -483,6 +484,244 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-22-shared-todo-list" data-topic="Shared to-do list" data-domain="Real-time messaging" data-date="2026-12-22" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Real-time messaging</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-22">22 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design a shared to-do list</h2>
+        <p class="lede">Three flatmates share a grocery list on their phones. One ticks off "milk", and it is ticked on the other two phones a moment later. If two people edit the same item at the same time, nobody's change should vanish.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-22-shared-todo-list-sec-functional">Features</a>
+          <a href="#2026-12-22-shared-todo-list-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-22-shared-todo-list-sec-entities">Entities</a>
+          <a href="#2026-12-22-shared-todo-list-sec-api">API</a>
+          <a href="#2026-12-22-shared-todo-list-sec-hld">Design</a>
+          <a href="#2026-12-22-shared-todo-list-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-22-shared-todo-list-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">5 terms used below</span></summary>
+          <dl>
+            <div><dt>WebSocket</dt><dd>A connection that stays open after the first request, so the server can send the phone news at any time without being asked.</dd></div>
+            <div><dt>Version check</dt><dd>Every item carries a version number. An edit says which version it started from, and is refused if someone changed the item since.</dd></div>
+            <div><dt>Pub/sub</dt><dd>Publish and subscribe: a server publishes a message to a named channel, and every server subscribed to that channel receives it.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It serves reads, and takes over if the main one dies.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-22-shared-todo-list-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Add, edit and tick off items on a list that several people share.</li>
+            <li>Everyone with the list open sees changes live, over a <dfn class="term" title="A connection that stays open after the first request, so the server can send the phone news at any time.">WebSocket</dfn>.</li>
+            <li>Open a list and load all its items.</li>
+          </ul>
+          <p class="out">Out of scope: login, sharing invitations, offline editing, text edited by several people at once.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-22-shared-todo-list-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Live within about a second.</strong> A shared list that updates only on refresh feels broken.</li>
+            <li><strong>No lost edits.</strong> Two people editing one item must never silently overwrite each other.</li>
+            <li><strong>Fast to open.</strong> People open the list in the shop aisle, on a weak connection.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-22-shared-todo-list-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>List:</strong> a title and the people who may use it.</li>
+            <li><strong>Item:</strong> its text, a done flag and a version number.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-22-shared-todo-list-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/lists/{list_id}/items</code></div>
+              <p>Adds an item. The user comes from the auth token. 403 if they are not on the list, 422 beyond 500 items per list (an assumed limit).</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "text": "milk" }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "item_id": "01J8Z3K4",
+  "text": "milk", "done": false,
+  "version": 1 }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method patch">PATCH</span><code>/items/{item_id}</code></div>
+              <p>Changes the text or the done flag. It carries the version the client last saw. If the item has moved on, the answer is 409 Conflict with the current item.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "done": true, "version": 1 }</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "item_id": "01J8Z3K4",
+  "done": true, "version": 2 }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/lists/{list_id}/items?cursor=</code></div>
+              <p>One page of items, oldest first, plus a cursor for the next page. Live updates arrive separately, over a WebSocket opened at <code>/lists/{list_id}/live</code>.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "items": [ { "item_id": "01J8Z3K4",
+    "text": "milk", "done": true,
+    "version": 2 } ],
+  "next_cursor": null }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-22-shared-todo-list-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 100,000 people have a list open and each edits about once a minute: roughly 1,700 writes a second. One database handles that, so no sharding yet. Requests go to identical app servers that keep no data, behind a load balancer.</p>
+            <h4>1. Add and change items</h4>
+            <p>The server makes a time-sortable item_id (ULID-style), saves the row and answers. A change is one update that only succeeds if the version still matches, and it adds 1 to the version.</p>
+            <h4>2. Open a list</h4>
+            <p>One indexed read of one list's rows, which is cheap, so no cache is needed yet.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: items</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>list_id, item_id</td><td>text</td><td>primary key: one list's items sit together, in time order</td></tr>
+                  <tr><td>text, done</td><td>text, bool</td><td>the content</td></tr>
+                  <tr><td>version</td><td>int</td><td>used by the version check</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple shared to-do list. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 320" role="img" aria-labelledby="2026-12-22-shared-todo-list-d1-t 2026-12-22-shared-todo-list-d1-d">
+                <title id="2026-12-22-shared-todo-list-d1-t">Simple shared to-do list</title>
+                <desc id="2026-12-22-shared-todo-list-d1-d">A client sends edits and reads to an app server. The app server checks the version and saves items in a database. A sign shows the items table.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="80" width="70" height="60"/><text class="d-text" x="45" y="116" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M80 110H180"/><path class="d-arrow" d="M174 104L182 110L174 116Z"/><path class="d-arrow" d="M86 104L78 110L86 116Z"/><text class="d-label" style="--i:1" x="130" y="98" text-anchor="middle">1 edit, read</text>
+<g class="d-node cmd" style="--i:2"><rect x="180" y="55" width="190" height="110"/><text class="d-text" x="275" y="83" text-anchor="middle">App server</text><text class="d-item" x="192" y="108">- check the version</text><text class="d-item" x="192" y="128">- save the item</text><text class="d-item" x="192" y="148">- read a whole list</text></g>
+<path class="d-edge" style="--i:3" d="M370 110H470"/><path class="d-arrow" d="M464 104L472 110L464 116Z"/><path class="d-arrow" d="M376 104L368 110L376 116Z"/><text class="d-label" style="--i:3" x="420" y="98" text-anchor="middle">2 save, read</text>
+<g class="d-node chest" style="--i:4"><rect x="470" y="80" width="150" height="60"/><text class="d-text" x="545" y="116" text-anchor="middle">Database</text></g>
+<path class="d-line" style="--i:4" d="M545 140V165"/>
+<g class="d-note" style="--i:4"><rect x="450" y="165" width="190" height="125"/><text class="d-note-t" x="462" y="187">items table</text><text class="d-mono" x="462" y="209">list_id+item_id  PK</text><text class="d-mono" x="462" y="227">text, done</text><text class="d-mono" x="462" y="245">version</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.5;1" calcMode="linear" path="M80 110H470"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.48;.5;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = an edit: the app server checks the version and saves the item. It does not yet tell anyone else.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why save first, then announce?</strong> The database is the truth. A live push can be missed, but the saved item cannot, so a phone that reconnects just reloads the list.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-22-shared-todo-list-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do changes reach everyone live?</h4>
+            <p>At 100,000 open lists, no single server can hold every connection, so the flatmates' phones often sit on different servers.</p>
+            <ol class="options">
+              <li><strong>Phones ask every few seconds.</strong> Simple, but it is slow and floods the servers with empty questions.</li>
+              <li><strong>One server holds all connections.</strong> Easy, but one machine caps the whole product.</li>
+              <li class="pick"><strong>WebSocket servers plus <dfn class="term" title="Publish and subscribe: a server publishes a message to a named channel, and every server subscribed to that channel receives it.">pub/sub</dfn>.</strong><span class="pick-tag">Pick</span> Each phone keeps one connection, and servers pass changes to each other.</li>
+            </ol>
+            <p>A sync service holds the connections, about 10,000 each (an assumption), so roughly 10 servers. When the first local phone opens a list, the server subscribes to the channel list:{id}. After saving, the edit service publishes the change there, and each subscribed server pushes it down its connections. Pub/sub delivers at most once and keeps nothing. If it is down, edits still save and the live push is lost, so phones reload the list when they reconnect.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we stop two edits overwriting each other?</h4>
+            <p>Anna and Ben both tick "milk" and rename it at the same moment.</p>
+            <ol class="options">
+              <li><strong>Last write wins.</strong> Simple, but one person's change silently vanishes.</li>
+              <li><strong>Lock the item while someone edits.</strong> Safe, but a phone that goes offline holds the lock.</li>
+              <li class="pick"><strong>Version check.</strong><span class="pick-tag">Pick</span> No locks, and a clash is noticed rather than hidden.</li>
+            </ol>
+            <p>The save is one statement: "update where item_id = ? and version = ?", adding 1 to the version. Zero rows changed means someone got there first, so the answer is 409 with the current item, and the app shows it and lets the user retry. Edits to different items never clash. A list is where slightly stale data is fine; the same item is where it is not.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added pub/sub and the version check. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> routes by path. Long-lived connections and short requests need very different machines, so the sync, edit and list services are separate and can be scaled alone. The database has a <dfn class="term" title="A live copy of a database on another machine. It serves reads, and takes over if the main one dies.">replica</dfn> that serves list reads, and takes over if the primary fails.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-22-shared-todo-list-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final shared to-do list. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 860" role="img" aria-labelledby="2026-12-22-shared-todo-list-d2-t 2026-12-22-shared-todo-list-d2-d">
+                <title id="2026-12-22-shared-todo-list-d2-t">Final shared to-do list</title>
+                <desc id="2026-12-22-shared-todo-list-d2-d">A client goes through an API gateway. The WebSocket connection goes to the sync service, which subscribes to a pub/sub channel per list. POST and PATCH go to the edit service, which saves the item in the database primary and publishes the change to pub/sub, which delivers it to the sync service. GET list goes to the list service, which reads from the database replica. Signs show what pub/sub and the database hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="370" width="75" height="60"/><text class="d-text" x="47" y="406" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M85 400H105"/><path class="d-arrow" d="M99 394L107 400L99 406Z"/><path class="d-arrow" d="M91 394L83 400L91 406Z"/>
+<g class="d-node" style="--i:1"><rect x="105" y="40" width="80" height="720"/><text class="d-text" x="145" y="380" text-anchor="middle">API</text><text class="d-text" x="145" y="398" text-anchor="middle">gateway</text><text class="d-item" x="113" y="426">- one door</text><text class="d-item" x="113" y="446">- by path</text></g>
+<path class="d-edge" style="--i:2" d="M185 110H300"/><path class="d-arrow" d="M294 104L302 110L294 116Z"/><path class="d-arrow" d="M191 104L183 110L191 116Z"/><text class="d-label" style="--i:2" x="242" y="98" text-anchor="middle">WS /live</text>
+<g class="d-node cmd" style="--i:3"><rect x="300" y="40" width="170" height="140"/><text class="d-text" x="385" y="68" text-anchor="middle">Sync</text><text class="d-text" x="385" y="86" text-anchor="middle">service</text><text class="d-item" x="312" y="114">- hold WebSockets</text><text class="d-item" x="312" y="134">- join list channels</text><text class="d-item" x="312" y="154">- push to phones</text></g>
+<path class="d-edge accent" style="--i:4" d="M385 180V230"/><path class="d-arrow accent" d="M379 188L385 180L391 188Z"/><path class="d-arrow accent" d="M379 222L385 230L391 222Z"/><text class="d-label" style="--i:4" x="395" y="210">3 deliver</text>
+<g class="d-node furnace" style="--i:5"><rect x="300" y="230" width="170" height="90"/><text class="d-text" x="385" y="258" text-anchor="middle">Pub/sub</text><text class="d-item" x="312" y="286">- one channel a list</text><text class="d-item" x="312" y="306">- passes it on</text></g>
+<path class="d-line" style="--i:5" d="M470 275H490"/>
+<g class="d-note" style="--i:5"><rect x="490" y="220" width="200" height="110"/><text class="d-note-t" x="502" y="242">change message</text><text class="d-mono" x="502" y="264">channel list:{id}</text><text class="d-mono" x="502" y="282">item_id, text, done</text><text class="d-mono" x="502" y="300">version</text></g>
+<path class="d-edge accent" style="--i:6" d="M385 380V320"/><path class="d-arrow accent" d="M379 328L385 320L391 328Z"/><text class="d-label" style="--i:6" x="395" y="355">2 publish</text>
+<path class="d-edge accent" style="--i:7" d="M185 450H300"/><path class="d-arrow accent" d="M294 444L302 450L294 456Z"/><path class="d-arrow accent" d="M191 444L183 450L191 456Z"/><text class="d-label" style="--i:7" x="242" y="438" text-anchor="middle">PATCH, POST</text>
+<g class="d-node cmd" style="--i:8"><rect x="300" y="380" width="170" height="140"/><text class="d-text" x="385" y="408" text-anchor="middle">Edit</text><text class="d-text" x="385" y="426" text-anchor="middle">service</text><text class="d-item" x="312" y="454">- make the item id</text><text class="d-item" x="312" y="474">- check the version</text><text class="d-item" x="312" y="494">- save, then publish</text></g>
+<path class="d-edge accent" style="--i:9" d="M470 450H580"/><path class="d-arrow accent" d="M574 444L582 450L574 456Z"/><text class="d-label" style="--i:9" x="525" y="438" text-anchor="middle">1 save</text>
+<g class="d-node chest" style="--i:10"><rect x="580" y="380" width="170" height="320"/><text class="d-text" x="665" y="408" text-anchor="middle">Database</text><text class="d-item" x="592" y="436">- primary: saves</text><text class="d-item" x="592" y="456">- replica: reads</text></g>
+<path class="d-line" style="--i:10" d="M665 700V720"/>
+<g class="d-note" style="--i:10"><rect x="560" y="720" width="190" height="120"/><text class="d-note-t" x="572" y="742">items</text><text class="d-mono" x="572" y="764">list_id+item_id  PK</text><text class="d-mono" x="572" y="782">text, done</text><text class="d-mono" x="572" y="800">version</text><text class="d-mono" x="572" y="818">(1 row per item)</text></g>
+<path class="d-edge" style="--i:11" d="M185 660H300"/><path class="d-arrow" d="M294 654L302 660L294 666Z"/><path class="d-arrow" d="M191 654L183 660L191 666Z"/><text class="d-label" style="--i:11" x="242" y="648" text-anchor="middle">GET /items</text>
+<g class="d-node cmd" style="--i:12"><rect x="300" y="590" width="170" height="140"/><text class="d-text" x="385" y="618" text-anchor="middle">List</text><text class="d-text" x="385" y="636" text-anchor="middle">service</text><text class="d-item" x="312" y="664">- read one list</text><text class="d-item" x="312" y="684">- from the replica</text><text class="d-item" x="312" y="704">- one page at a time</text></g>
+<path class="d-edge" style="--i:13" d="M470 660H580"/><path class="d-arrow" d="M574 654L582 660L574 666Z"/><path class="d-arrow" d="M476 654L468 660L476 666Z"/><text class="d-label" style="--i:13" x="525" y="648" text-anchor="middle">4 read</text>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.45;1" calcMode="linear" path="M85 400H145V450H385V110"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.43;.45;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M85 400H145V660H580"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;0.5;0.51;0.89;0.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = an edit: saved, published, delivered to the sync service and pushed to every open phone. Cyan = opening a list from the replica.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Cache each hot list, cleared when it changes.</li>
+              <li>Let phones queue edits offline and replay them on reconnect.</li>
+              <li>Shard items by list_id when one database is not enough.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-22-shared-todo-list-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>What if the phone's connection drops?</dt><dd>It reconnects and reloads the list, so any missed push is repaired.</dd></div>
+            <div><dt>Why not long polling or server-sent events?</dt><dd>Both work for push; WebSocket also lets the phone send over the same connection.</dd></div>
+            <div><dt>What about two people typing in one item?</dt><dd>That needs merge techniques (OT or CRDTs), beyond this question; the version check is enough here.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Pushing the change to other phones without saving it first.</li>
+            <li>Forgetting that phones sit on different servers, so one server cannot reach them all.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Say out loud which data may be stale (the list view) and which may not (one item's edit).</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>Traffic, connection counts and the 500-item limit are assumptions. Last-write-wins or CRDTs are also valid answers, with different trade-offs.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API">MDN, WebSockets API</a>; <a href="https://redis.io/docs/latest/develop/interact/pubsub/">Redis docs, Pub/Sub</a>; <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>. This is a common approach, not a claim about any company's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-21-error-tracking" data-topic="Error tracking" data-domain="Write-heavy logging" data-date="2026-12-21" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
