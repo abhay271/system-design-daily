@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-23-parking-finder"><time datetime="2026-12-23">2026-12-23</time><span>Parking finder: geohash squares find lots fast, a queue and atomic counter keep free spaces right</span></a></li>
         <li><a href="#2026-12-22-shared-todo-list"><time datetime="2026-12-22">2026-12-22</time><span>Shared to-do list: pub/sub carries changes between servers, a version check stops lost edits</span></a></li>
         <li><a href="#2026-12-21-error-tracking"><time datetime="2026-12-21">2026-12-21</time><span>Error tracker: a queue absorbs spikes, a fingerprint groups the same crash</span></a></li>
         <li><a href="#2026-12-20-shopping-cart"><time datetime="2026-12-20">2026-12-20</time><span>Shopping cart: cache each cart, read prices live from one place</span></a></li>
@@ -484,6 +485,249 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-23-parking-finder" data-topic="Parking finder" data-domain="Geo &amp; location" data-date="2026-12-23" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Geo &amp; location</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-23">23 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design a parking finder</h2>
+        <p class="lede">You drive into a busy city and open an app that shows the car parks near you, with how many spaces are free in each. Gates count cars in and out. The hard parts are finding "near me" quickly and keeping that number correct.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-23-parking-finder-sec-functional">Features</a>
+          <a href="#2026-12-23-parking-finder-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-23-parking-finder-sec-entities">Entities</a>
+          <a href="#2026-12-23-parking-finder-sec-api">API</a>
+          <a href="#2026-12-23-parking-finder-sec-hld">Design</a>
+          <a href="#2026-12-23-parking-finder-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-23-parking-finder-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">6 terms used below</span></summary>
+          <dl>
+            <div><dt>Geohash</dt><dd>A short text code for a small square on the map. Squares that are close together share the start of their code.</dd></div>
+            <div><dt>Queue</dt><dd>A waiting line for messages. The sender drops one in and moves on, and another program takes it out later.</dd></div>
+            <div><dt>Worker</dt><dd>A background program that takes messages off a queue and does the work.</dd></div>
+            <div><dt>Atomic counter</dt><dd>A number whose add-one or take-one step cannot be interrupted, so two cars arriving together are both counted.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+            <div><dt>Replica</dt><dd>A live copy of a database on another machine. It serves reads, and takes over if the main one dies.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-23-parking-finder-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Search for car parks near a point on the map, each with its free spaces.</li>
+            <li>Gates report every car that enters or leaves a car park.</li>
+            <li>Open one car park to see its details.</li>
+          </ul>
+          <p class="out">Out of scope: reserving a space, payments, directions, live push to the phone.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-23-parking-finder-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Fast "near me" search.</strong> Drivers will not wait.</li>
+            <li><strong>Correct, fairly fresh counts.</strong> A few seconds of delay is fine, a wrong count is not.</li>
+            <li><strong>Survives bursts.</strong> When a concert ends, thousands of cars leave at once.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-23-parking-finder-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Lot:</strong> a car park with a name, a position and a capacity.</li>
+            <li><strong>Gate event:</strong> one car entering or leaving a lot, with its own unique id.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-23-parking-finder-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/lots?lat=&amp;lng=&amp;radius=&amp;cursor=</code></div>
+              <p>The closest lots first, one page at a time. A radius over 5 km (an assumed limit) gets 400 Bad Request.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "lots": [ { "lot_id": "42",
+    "name": "Central Garage",
+    "distance_m": 350,
+    "free_spots": 18 } ],
+  "next_cursor": "c8f1" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/lots/{lot_id}/events</code></div>
+              <p>A gate reports one car. The gate's device token says who is calling. The event is queued, not yet counted, so the answer is 202 Accepted. A repeated event_id is accepted and ignored. An unknown lot is 404.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "event_id": "9f2c-71aa",
+  "type": "enter" }</pre></div>
+                <div><span class="io-l">Response 202 Accepted</span><pre>{ "status": "queued" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/lots/{lot_id}</code></div>
+              <p>One lot's details and its free spaces. 404 if it does not exist.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>(none)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "lot_id": "42", "name": "Central Garage",
+  "capacity": 120, "free_spots": 18 }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-23-parking-finder-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 50,000 lots, each with about 2 cars in or out a minute: 100,000 a minute, roughly 1,700 writes a second. Requests go to identical app servers that keep no data, behind a load balancer. Lot ids come from a database sequence, and each gate makes its own event_id (a UUID).</p>
+            <h4>1. Find lots near me</h4>
+            <p>Every lot is one row with its latitude, longitude and a geohash. The search turns the driver's position into the same kind of code, reads the matching rows, and sorts them by distance.</p>
+            <h4>2. Report cars in and out</h4>
+            <p>The simplest version adds or subtracts 1 on the lot's free_spots column.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: lots</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>lot_id</td><td>bigint</td><td>primary key</td></tr>
+                  <tr><td>name, lat, lng</td><td>text, float</td><td>the place</td></tr>
+                  <tr><td>geohash</td><td>text</td><td>index: the main search looks this up</td></tr>
+                  <tr><td>capacity, free_spots</td><td>int</td><td>spaces in total, spaces free now</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple parking finder. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 320" role="img" aria-labelledby="2026-12-23-parking-finder-d1-t 2026-12-23-parking-finder-d1-d">
+                <title id="2026-12-23-parking-finder-d1-t">Simple parking finder</title>
+                <desc id="2026-12-23-parking-finder-d1-d">A client reports cars entering and leaving, and searches for lots, through one app server. The app server saves and reads the database. A sign shows the lots table, including free_spots.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="80" width="70" height="60"/><text class="d-text" x="45" y="116" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M80 110H180"/><path class="d-arrow" d="M174 104L182 110L174 116Z"/><path class="d-arrow" d="M86 104L78 110L86 116Z"/><text class="d-label" style="--i:1" x="130" y="98" text-anchor="middle">1 report, find</text>
+<g class="d-node cmd" style="--i:2"><rect x="180" y="55" width="190" height="110"/><text class="d-text" x="275" y="83" text-anchor="middle">App server</text><text class="d-item" x="192" y="111">- count cars in and out</text><text class="d-item" x="192" y="131">- find lots near you</text><text class="d-item" x="192" y="151">- show free spots</text></g>
+<path class="d-edge" style="--i:3" d="M370 110H470"/><path class="d-arrow" d="M464 104L472 110L464 116Z"/><path class="d-arrow" d="M376 104L368 110L376 116Z"/><text class="d-label" style="--i:3" x="420" y="98" text-anchor="middle">2 save, read</text>
+<g class="d-node chest" style="--i:4"><rect x="470" y="80" width="150" height="60"/><text class="d-text" x="545" y="116" text-anchor="middle">Database</text></g>
+<path class="d-line" style="--i:4" d="M545 140V165"/>
+<g class="d-note" style="--i:4"><rect x="450" y="165" width="190" height="140"/><text class="d-note-t" x="462" y="187">lots table</text><text class="d-mono" x="462" y="209">lot_id  PK</text><text class="d-mono" x="462" y="227">name, lat, lng</text><text class="d-mono" x="462" y="245">geohash  (index)</text><text class="d-mono" x="462" y="263">capacity</text><text class="d-mono" x="462" y="281">free_spots</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.5;1" calcMode="linear" path="M80 110H470"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.48;.5;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = a report or a search going through the app server to the database, which holds everything including the free-spot count.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why not reserve spaces?</strong> The count is a guide, so slight staleness is fine. A reservation needs exact, locked state.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-23-parking-finder-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we find nearby lots fast?</h4>
+            <p>Latitude and longitude are two numbers, and a normal index sorts by only one of them.</p>
+            <ol class="options">
+              <li><strong>Measure distance to every lot.</strong> Correct, but reads all 50,000 rows.</li>
+              <li><strong>Index lat and lng separately.</strong> The other range still matches a whole strip.</li>
+              <li class="pick"><strong><dfn class="term" title="A short text code for a small square on the map. Squares that are close together share the start of their code.">Geohash</dfn> cells.</strong><span class="pick-tag">Pick</span> One indexed lookup on a text column.</li>
+            </ol>
+            <p>A 6-character geohash is a square roughly 1 km by 0.6 km. The search looks up the driver's square plus its 8 neighbours, because a driver near an edge has lots in the next square. It then measures exact distance on those few rows. The lots table rarely changes, so a <dfn class="term" title="A live copy of a database on another machine. It serves reads, and takes over if the main one dies.">replica</dfn> serves it easily. A quadtree or PostGIS index are also valid answers.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we keep free counts correct?</h4>
+            <p>A burst must neither lose a car nor count one twice.</p>
+            <ol class="options">
+              <li><strong>Update the lots row each time.</strong> Simple, but busy lots become hot rows and every search competes with the writes.</li>
+              <li><strong>Count open parking sessions on every search.</strong> Exact, but far too slow.</li>
+              <li class="pick"><strong>Queue plus a fast <dfn class="term" title="A number whose add-one or take-one step cannot be interrupted, so two cars arriving together are both counted.">atomic counter</dfn>.</strong><span class="pick-tag">Pick</span> Cheap, correct, easy to repair.</li>
+            </ol>
+            <p>The event service checks the lot exists, puts the event on a <dfn class="term" title="A waiting line for messages. The sender drops one in and moves on, and another program takes it out later.">queue</dfn> keyed by lot_id (so one lot's events stay in order) and answers 202. A <dfn class="term" title="A background program that takes messages off a queue and does the work.">worker</dfn> remembers each event_id for a day, so a gate that retries is counted once, then adds or subtracts 1 in a Redis-style store, never going below 0 or above capacity. If the queue is down, gates retry. If the counts store is lost, gates also send their full count every few minutes (an assumption), which refills it. The lots table no longer holds free_spots.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added geohash search on a replica, and a queue, worker and counter for the free numbers. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> routes by path. Gate writes come in bursts and searches steadily, so the two sides scale separately.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-23-parking-finder-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final parking finder. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 960" role="img" aria-labelledby="2026-12-23-parking-finder-d2-t 2026-12-23-parking-finder-d2-d">
+                <title id="2026-12-23-parking-finder-d2-t">Final parking finder</title>
+                <desc id="2026-12-23-parking-finder-d2-d">A client goes through an API gateway. POST events go to the event service, which puts each gate event on a queue. A worker takes events off the queue and adds or subtracts one in the live counts store. GET lots goes to the search service, which finds lots by geohash in the database replica and adds free counts from the live counts store. Signs show what the queue, the live counts and the lots table hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="370" width="75" height="60"/><text class="d-text" x="47" y="406" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M85 400H105"/><path class="d-arrow" d="M99 394L107 400L99 406Z"/><path class="d-arrow" d="M91 394L83 400L91 406Z"/>
+<g class="d-node" style="--i:1"><rect x="105" y="40" width="80" height="740"/><text class="d-text" x="145" y="380" text-anchor="middle">API</text><text class="d-text" x="145" y="398" text-anchor="middle">gateway</text><text class="d-item" x="113" y="426">- one door</text><text class="d-item" x="113" y="446">- by path</text></g>
+<path class="d-edge accent" style="--i:2" d="M185 100H300"/><path class="d-arrow accent" d="M294 94L302 100L294 106Z"/><path class="d-arrow accent" d="M191 94L183 100L191 106Z"/><text class="d-label" style="--i:2" x="242" y="88" text-anchor="middle">POST /events</text>
+<g class="d-node cmd" style="--i:3"><rect x="300" y="40" width="170" height="130"/><text class="d-text" x="385" y="68" text-anchor="middle">Event</text><text class="d-text" x="385" y="86" text-anchor="middle">service</text><text class="d-item" x="312" y="114">- check the lot exists</text><text class="d-item" x="312" y="134">- put event on queue</text><text class="d-item" x="312" y="154">- answer 202</text></g>
+<path class="d-edge accent" style="--i:4" d="M385 170V230"/><path class="d-arrow accent" d="M379 222L385 230L391 222Z"/><text class="d-label" style="--i:4" x="395" y="205">1 queue it</text>
+<g class="d-node furnace" style="--i:5"><rect x="300" y="230" width="170" height="90"/><text class="d-text" x="385" y="258" text-anchor="middle">Queue</text><text class="d-item" x="312" y="286">- one lane per lot</text><text class="d-item" x="312" y="306">- holds spikes</text></g>
+<path class="d-line" style="--i:5" d="M470 275H490"/>
+<g class="d-note" style="--i:5"><rect x="490" y="200" width="200" height="100"/><text class="d-note-t" x="502" y="222">gate event</text><text class="d-mono" x="502" y="244">event_id</text><text class="d-mono" x="502" y="262">lot_id</text><text class="d-mono" x="502" y="280">enter or exit</text></g>
+<path class="d-edge accent" style="--i:6" d="M385 320V390"/><path class="d-arrow accent" d="M379 382L385 390L391 382Z"/><text class="d-label" style="--i:6" x="395" y="360">2 consume</text>
+<g class="d-node furnace" style="--i:7"><rect x="300" y="390" width="170" height="140"/><text class="d-text" x="385" y="418" text-anchor="middle">Worker</text><text class="d-item" x="312" y="446">- skip repeated events</text><text class="d-item" x="312" y="466">- add 1 or take 1</text><text class="d-item" x="312" y="486">- keep it from 0 to full</text></g>
+<path class="d-edge accent" style="--i:8" d="M470 470H580"/><path class="d-arrow accent" d="M574 464L582 470L574 476Z"/><text class="d-label" style="--i:8" x="525" y="458" text-anchor="middle">3 +1 / -1</text>
+<g class="d-note" style="--i:9"><rect x="560" y="325" width="190" height="95"/><text class="d-note-t" x="572" y="347">live counts</text><text class="d-mono" x="572" y="369">free:{lot_id}</text><text class="d-mono" x="572" y="387">-> free spots (int)</text><text class="d-mono" x="572" y="405">no expiry</text></g>
+<path class="d-line" style="--i:9" d="M665 420V440"/>
+<g class="d-node gem" style="--i:9"><rect x="580" y="440" width="170" height="220"/><text class="d-text" x="665" y="468" text-anchor="middle">Live counts</text><text class="d-item" x="592" y="496">- one number per lot</text><text class="d-item" x="592" y="516">- saved to disk too</text><text class="d-item" x="592" y="536">- has a standby copy</text></g>
+<path class="d-edge" style="--i:10" d="M185 640H300"/><path class="d-arrow" d="M294 634L302 640L294 646Z"/><path class="d-arrow" d="M191 634L183 640L191 646Z"/><text class="d-label" style="--i:10" x="242" y="628" text-anchor="middle">GET /lots</text>
+<g class="d-node cmd" style="--i:11"><rect x="300" y="600" width="170" height="140"/><text class="d-text" x="385" y="628" text-anchor="middle">Search</text><text class="d-text" x="385" y="646" text-anchor="middle">service</text><text class="d-item" x="312" y="674">- find the 9 grid cells</text><text class="d-item" x="312" y="694">- add the free counts</text><text class="d-item" x="312" y="714">- sort by distance</text></g>
+<path class="d-edge" style="--i:12" d="M470 640H580"/><path class="d-arrow" d="M574 634L582 640L574 646Z"/><path class="d-arrow" d="M476 634L468 640L476 646Z"/><text class="d-label" style="--i:12" x="525" y="628" text-anchor="middle">2 counts</text>
+<path class="d-edge" style="--i:13" d="M470 720H580"/><path class="d-arrow" d="M574 714L582 720L574 726Z"/><path class="d-arrow" d="M476 714L468 720L476 726Z"/><text class="d-label" style="--i:13" x="525" y="708" text-anchor="middle">1 find lots</text>
+<g class="d-node chest" style="--i:14"><rect x="580" y="700" width="170" height="100"/><text class="d-text" x="665" y="728" text-anchor="middle">Database</text><text class="d-item" x="592" y="756">- primary saves lots</text><text class="d-item" x="592" y="776">- replica serves reads</text></g>
+<path class="d-line" style="--i:14" d="M665 800V815"/>
+<g class="d-note" style="--i:14"><rect x="560" y="815" width="190" height="120"/><text class="d-note-t" x="572" y="837">lots table</text><text class="d-mono" x="572" y="859">lot_id  PK</text><text class="d-mono" x="572" y="877">name, lat, lng</text><text class="d-mono" x="572" y="895">geohash  (index)</text><text class="d-mono" x="572" y="913">capacity</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.45;1" calcMode="linear" path="M85 400H145V100H385V470H580"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.43;.45;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M85 400H145V640H580"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.5;.51;.89;.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = a gate reports a car: queued, then applied once by the worker to the live count. Cyan = a driver searches: lots from the replica, free counts from live counts.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>Cache search results per geohash square for a few seconds.</li>
+              <li>Shard the queue and counters by lot_id when one machine is not enough.</li>
+              <li>Add paid reservations with locked, exact counts.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-23-parking-finder-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>What if a gate sends the same event twice?</dt><dd>The unique event_id is remembered, so the second copy is ignored.</dd></div>
+            <div><dt>Why a queue, when the counter is already fast?</dt><dd>It absorbs bursts and lets the event service answer at once.</dd></div>
+            <div><dt>What if the count drifts from reality?</dt><dd>Gates send an absolute count now and then, and it overwrites the drift.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Searching only the driver's own geohash square and missing lots just across the edge.</li>
+            <li>Updating the count with "read, add 1, write back", which loses cars when two arrive together.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Name both problems early: "near me" is search, "free spaces" is counting.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>Traffic, the 5 km limit and the refresh interval are assumptions. Quadtrees and a database-only design are also valid answers, with different trade-offs.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://redis.io/docs/latest/commands/incr/">Redis docs, INCR</a>; <a href="https://en.wikipedia.org/wiki/Geohash">Geohash overview</a>; Alex Xu, <em>System Design Interview Vol. 2</em>, proximity service. This is a common approach, not a claim about any company's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-22-shared-todo-list" data-topic="Shared to-do list" data-domain="Real-time messaging" data-date="2026-12-22" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
