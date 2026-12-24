@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-24-otp-service"><time datetime="2026-12-24">2026-12-24</time><span>OTP verification: a self-expiring Redis code, with counters that cap texts and guesses</span></a></li>
         <li><a href="#2026-12-23-parking-finder"><time datetime="2026-12-23">2026-12-23</time><span>Parking finder: geohash squares find lots fast, a queue and atomic counter keep free spaces right</span></a></li>
         <li><a href="#2026-12-22-shared-todo-list"><time datetime="2026-12-22">2026-12-22</time><span>Shared to-do list: pub/sub carries changes between servers, a version check stops lost edits</span></a></li>
         <li><a href="#2026-12-21-error-tracking"><time datetime="2026-12-21">2026-12-21</time><span>Error tracker: a queue absorbs spikes, a fingerprint groups the same crash</span></a></li>
@@ -485,6 +486,233 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-24-otp-service" data-topic="OTP verification" data-domain="Counters &amp; limits" data-date="2026-12-24" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Counters &amp; limits</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-24">24 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design an OTP verification service</h2>
+        <p class="lede">You type your phone number to log in, and a text arrives with a 6-digit code. You type the code back and you are in. It is small, but easy to abuse: guessed codes, endless texts that cost money, codes that never expire.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-24-otp-service-sec-functional">Features</a>
+          <a href="#2026-12-24-otp-service-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-24-otp-service-sec-entities">Entities</a>
+          <a href="#2026-12-24-otp-service-sec-api">API</a>
+          <a href="#2026-12-24-otp-service-sec-hld">Design</a>
+          <a href="#2026-12-24-otp-service-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-24-otp-service-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">6 terms used below</span></summary>
+          <dl>
+            <div><dt>Hash</dt><dd>A one-way scramble of a value. You can check a guess against it, but you cannot turn it back into the original.</dd></div>
+            <div><dt>TTL</dt><dd>"Time to live". A saved item deletes itself when its timer runs out.</dd></div>
+            <div><dt>Rate limit</dt><dd>A cap on how often something may happen, such as 3 texts an hour.</dd></div>
+            <div><dt>Queue</dt><dd>A waiting line for jobs. The sender drops one in and moves on, and another program takes it out later.</dd></div>
+            <div><dt>Worker</dt><dd>A background program that takes jobs off a queue and does them.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-24-otp-service-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Ask for a code to be texted to a phone number.</li>
+            <li>Submit the code to prove you own that number.</li>
+            <li>Ask again if the text never came. The old code stops working.</li>
+          </ul>
+          <p class="out">Out of scope: email codes, authenticator apps, the login session itself.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-24-otp-service-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Short-lived, single-use codes.</strong> A code that lives forever, or works twice, is a weak lock.</li>
+            <li><strong>Abuse-proof.</strong> Texts cost money, and with only 1,000,000 possible codes, unlimited guessing would succeed.</li>
+            <li><strong>Responsive.</strong> Texting is slow, and the user should not stare at a spinner.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-24-otp-service-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Code:</strong> a phone number, the hash of its code, tries left, and an expiry time.</li>
+            <li><strong>Send job:</strong> one text waiting to go out, with its own unique id.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-24-otp-service-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/codes</code></div>
+              <p>Create and text a code. The user is not logged in yet, so the phone number is the only identity. The text is queued, so the answer is 202 Accepted, and it is the same for any number, so nobody learns who has an account. Too many requests get 429 Too Many Requests.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "phone": "+919876543210" }</pre></div>
+                <div><span class="io-l">Response 202 Accepted</span><pre>{ "status": "queued",
+  "expires_in": 300 }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/codes/check</code></div>
+              <p>Check a guess. A wrong or expired code is 400 Bad Request, and too many wrong tries is 429.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "phone": "+919876543210",
+  "code": "482913" }</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "verified": true }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-24-otp-service-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 1,000,000 logins a day: about 12 requests a second, so even a 10x rush is easy. Requests go to identical app servers that keep no data, behind a load balancer.</p>
+            <h4>1. Send a code</h4>
+            <p>The server makes a random 6-digit code from a secure random source and keeps a <dfn class="term" title="A one-way scramble of a value. You can check a guess against it, but you cannot turn it back into the original.">hash</dfn> of it, not the code, so a leaked store gives little away. It saves the hash for the phone number with a <dfn class="term" title="Time to live. A saved item deletes itself when its timer runs out.">TTL</dfn> of 5 minutes (an assumption) and texts the code through an SMS provider.</p>
+            <h4>2. Check a code, and resend</h4>
+            <p>The server loads the hash for that number, hashes the guess and compares. A match deletes the entry, so the code works once. Asking again simply overwrites the entry, which kills the old code.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Redis keys (the only store)</caption>
+                <thead><tr><th>Key</th><th>Value</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>otp:{phone}</td><td>code hash, tries left</td><td>TTL 5 minutes</td></tr>
+                  <tr><td>sends:{phone}</td><td>texts sent so far</td><td>TTL 1 hour</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple OTP service. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 320" role="img" aria-labelledby="2026-12-24-otp-service-d1-t 2026-12-24-otp-service-d1-d">
+                <title id="2026-12-24-otp-service-d1-t">Simple OTP service</title>
+                <desc id="2026-12-24-otp-service-d1-d">A client asks one app server for a code and later checks it. The app server saves and reads the code hash in a code store. A sign shows the key, the value and the five minute expiry.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="80" width="70" height="60"/><text class="d-text" x="45" y="116" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M80 110H180"/><path class="d-arrow" d="M174 104L182 110L174 116Z"/><path class="d-arrow" d="M86 104L78 110L86 116Z"/><text class="d-label" style="--i:1" x="130" y="98" text-anchor="middle">1 ask, check</text>
+<g class="d-node cmd" style="--i:2"><rect x="180" y="55" width="190" height="110"/><text class="d-text" x="275" y="83" text-anchor="middle">App server</text><text class="d-item" x="192" y="111">- make a random code</text><text class="d-item" x="192" y="131">- text it to the phone</text><text class="d-item" x="192" y="151">- compare a guess</text></g>
+<path class="d-edge" style="--i:3" d="M370 110H470"/><path class="d-arrow" d="M464 104L472 110L464 116Z"/><path class="d-arrow" d="M376 104L368 110L376 116Z"/><text class="d-label" style="--i:3" x="420" y="98" text-anchor="middle">2 save, read</text>
+<g class="d-node gem" style="--i:4"><rect x="470" y="80" width="150" height="60"/><text class="d-text" x="545" y="116" text-anchor="middle">Code store</text></g>
+<path class="d-line" style="--i:4" d="M545 140V165"/>
+<g class="d-note" style="--i:4"><rect x="450" y="165" width="190" height="110"/><text class="d-note-t" x="462" y="187">codes</text><text class="d-mono" x="462" y="209">otp:{phone}</text><text class="d-mono" x="462" y="227">-> code hash</text><text class="d-mono" x="462" y="245">TTL 5 min</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.5;1" calcMode="linear" path="M80 110H470"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.48;.5;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = a request or a guess reaching the app server, which saves or reads the code hash in the store. The store forgets it after 5 minutes.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why not a database table?</strong> Codes are tiny, short-lived and read once. A store with built-in expiry fits better than rows you must clean up.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-24-otp-service-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we keep a code short-lived and single-use?</h4>
+            <p>The code must vanish after 5 minutes or one success, whichever comes first, even with many servers.</p>
+            <ol class="options">
+              <li><strong>Memory on one app server.</strong> The check may land on a different server, and a restart loses everything.</li>
+              <li><strong>A database row with an expires_at column.</strong> Works, but expired rows need a cleanup job.</li>
+              <li class="pick"><strong>A Redis key with a TTL.</strong><span class="pick-tag">Pick</span> Every server sees it, and it deletes itself.</li>
+            </ol>
+            <p>The check must be one step: read the hash, compare, count the try, delete on a match. A small Redis script runs this as one unit, so two guesses sent at the same moment cannot both succeed. Codes need exact answers, never stale ones. If Redis fails, a standby takes over, and lost codes just mean users ask again.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we stop abuse?</h4>
+            <p>Attackers can guess codes, or request texts endlessly and run up the bill.</p>
+            <ol class="options">
+              <li><strong>Limit per IP address only.</strong> Many real users share one IP, and attackers rotate theirs.</li>
+              <li><strong>One daily cap for everyone.</strong> Stops the bill, but a single attacker locks out real users.</li>
+              <li class="pick"><strong><dfn class="term" title="A cap on how often something may happen, such as 3 texts an hour.">Rate limits</dfn> per phone number.</strong><span class="pick-tag">Pick</span> It protects exactly the thing being attacked.</li>
+            </ol>
+            <p>Sending: a counter per number adds 1 on every request and expires after an hour. From the 4th request it answers 429 (3 an hour is an assumption). Checking: each code starts with 5 tries, and the fifth wrong guess deletes the code. At 5 tries and 3 codes an hour, a guesser gets about 15 chances in 1,000,000 each hour.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added Redis with expiring codes and counters. Texting is slow side work, so the send service puts a job on a <dfn class="term" title="A waiting line for jobs. The sender drops one in and moves on, and another program takes it out later.">queue</dfn> and a <dfn class="term" title="A background program that takes jobs off a queue and does them.">worker</dfn> calls the SMS provider, retrying if it fails. If the queue is down, the request fails with 503. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> routes by path. Sends and checks are split because their jobs and loads differ.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-24-otp-service-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final OTP service. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 740" role="img" aria-labelledby="2026-12-24-otp-service-d2-t 2026-12-24-otp-service-d2-d">
+                <title id="2026-12-24-otp-service-d2-t">Final OTP service</title>
+                <desc id="2026-12-24-otp-service-d2-d">A client goes through an API gateway. POST codes goes to the send service, which checks the send limit and saves the code hash in Redis, then puts a send job on a queue. A worker takes the job and asks the SMS provider to text the code. POST codes check goes to the verify service, which reads and deletes the code hash in Redis. Signs show what Redis and the queue hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="330" width="75" height="60"/><text class="d-text" x="47" y="366" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M85 360H105"/><path class="d-arrow" d="M99 354L107 360L99 366Z"/><path class="d-arrow" d="M91 354L83 360L91 366Z"/>
+<g class="d-node" style="--i:1"><rect x="105" y="40" width="80" height="680"/><text class="d-text" x="145" y="340" text-anchor="middle">API</text><text class="d-text" x="145" y="358" text-anchor="middle">gateway</text><text class="d-item" x="113" y="386">- one door</text><text class="d-item" x="113" y="406">- by path</text></g>
+<path class="d-edge" style="--i:2" d="M185 100H330"/><path class="d-arrow" d="M324 94L332 100L324 106Z"/><path class="d-arrow" d="M191 94L183 100L191 106Z"/><text class="d-label" style="--i:2" x="257" y="88" text-anchor="middle">POST /codes/check</text>
+<g class="d-node cmd" style="--i:3"><rect x="330" y="40" width="170" height="130"/><text class="d-text" x="415" y="68" text-anchor="middle">Verify</text><text class="d-text" x="415" y="86" text-anchor="middle">service</text><text class="d-item" x="342" y="114">- find the saved hash</text><text class="d-item" x="342" y="134">- compare, count tries</text><text class="d-item" x="342" y="154">- delete on a match</text></g>
+<path class="d-edge" style="--i:4" d="M500 100H620"/><path class="d-arrow" d="M614 94L622 100L614 106Z"/><path class="d-arrow" d="M506 94L498 100L506 106Z"/><text class="d-label" style="--i:4" x="560" y="88" text-anchor="middle">read, delete</text>
+<g class="d-node gem" style="--i:5"><rect x="620" y="40" width="130" height="260"/><text class="d-text" x="685" y="68" text-anchor="middle">Redis</text><text class="d-item" x="630" y="136">- code hashes</text><text class="d-item" x="630" y="156">- send counters</text><text class="d-item" x="630" y="176">- self-expiring</text><text class="d-item" x="630" y="196">- standby copy</text></g>
+<path class="d-line" style="--i:5" d="M685 300V315"/>
+<g class="d-note" style="--i:5"><rect x="560" y="315" width="190" height="115"/><text class="d-note-t" x="572" y="337">redis keys</text><text class="d-mono" x="572" y="359">otp:{phone} -> hash</text><text class="d-mono" x="572" y="377">  + tries left, TTL 5m</text><text class="d-mono" x="572" y="395">sends:{phone} -> count</text><text class="d-mono" x="572" y="413">  TTL 1 hour</text></g>
+<path class="d-edge accent" style="--i:6" d="M185 265H330"/><path class="d-arrow accent" d="M324 259L332 265L324 271Z"/><path class="d-arrow accent" d="M191 259L183 265L191 271Z"/><text class="d-label" style="--i:6" x="257" y="253" text-anchor="middle">POST /codes</text>
+<g class="d-node cmd" style="--i:7"><rect x="330" y="200" width="170" height="150"/><text class="d-text" x="415" y="228" text-anchor="middle">Send</text><text class="d-text" x="415" y="246" text-anchor="middle">service</text><text class="d-item" x="342" y="274">- check send limit</text><text class="d-item" x="342" y="294">- make a random code</text><text class="d-item" x="342" y="314">- save its hash, 5 min</text><text class="d-item" x="342" y="334">- queue the text</text></g>
+<path class="d-edge accent" style="--i:8" d="M500 265H620"/><path class="d-arrow accent" d="M614 259L622 265L614 271Z"/><path class="d-arrow accent" d="M506 259L498 265L506 271Z"/><text class="d-label" style="--i:8" x="560" y="253" text-anchor="middle">1 limit, save</text>
+<path class="d-edge accent" style="--i:9" d="M415 350V420"/><path class="d-arrow accent" d="M409 412L415 420L421 412Z"/><text class="d-label" style="--i:9" x="425" y="392">2 queue job</text>
+<g class="d-node furnace" style="--i:10"><rect x="330" y="420" width="170" height="90"/><text class="d-text" x="415" y="448" text-anchor="middle">Queue</text><text class="d-item" x="342" y="476">- one job per text</text><text class="d-item" x="342" y="496">- holds spikes</text></g>
+<path class="d-line" style="--i:10" d="M500 465H520"/>
+<g class="d-note" style="--i:10"><rect x="520" y="445" width="190" height="100"/><text class="d-note-t" x="532" y="467">send job</text><text class="d-mono" x="532" y="489">job_id  UUID</text><text class="d-mono" x="532" y="507">phone</text><text class="d-mono" x="532" y="525">message text</text></g>
+<path class="d-edge accent" style="--i:11" d="M415 510V580"/><path class="d-arrow accent" d="M409 572L415 580L421 572Z"/><text class="d-label" style="--i:11" x="425" y="552">3 take job</text>
+<g class="d-node furnace" style="--i:12"><rect x="330" y="580" width="170" height="120"/><text class="d-text" x="415" y="608" text-anchor="middle">Worker</text><text class="d-item" x="342" y="636">- build the text</text><text class="d-item" x="342" y="656">- call SMS provider</text><text class="d-item" x="342" y="676">- retry if it fails</text></g>
+<path class="d-edge accent" style="--i:13" d="M500 640H620"/><path class="d-arrow accent" d="M614 634L622 640L614 646Z"/><path class="d-arrow accent" d="M506 634L498 640L506 646Z"/><text class="d-label" style="--i:13" x="560" y="628" text-anchor="middle">4 send text</text>
+<g class="d-node" style="--i:14"><rect x="620" y="600" width="130" height="90"/><text class="d-text" x="685" y="628" text-anchor="middle">SMS</text><text class="d-text" x="685" y="646" text-anchor="middle">provider</text><text class="d-item" x="630" y="672">- sends texts</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.45;1" calcMode="linear" path="M85 360H145V265H415V640H620"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.43;.45;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M85 360H145V100H620"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.5;.51;.89;.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = a code request: limit checked, hash saved, text queued, worker sends it. Cyan = a guess: the verify service reads the hash in Redis and deletes it on a match.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>A loose per-IP limit at the gateway as a second layer.</li>
+              <li>A backup SMS provider.</li>
+              <li>Move to authenticator apps or passkeys, which cost nothing per login.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-24-otp-service-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>Why 6 digits and not 4?</dt><dd>4 digits is only 10,000 options. 6 gives 1,000,000, and the try limit does the rest.</dd></div>
+            <div><dt>What if the same job is texted twice?</dt><dd>Harmless: it carries the same code. The job id lets the worker skip repeats.</dd></div>
+            <div><dt>What if the SMS never arrives?</dt><dd>The user taps resend, which is rate-limited and replaces the old code.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Forgetting to limit wrong guesses, so the code can be brute-forced.</li>
+            <li>Storing the code in an app server's memory, where another server cannot see it.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Start from the attacker: "what stops guessing, and what stops a huge SMS bill?"</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>The 5-minute expiry, 5 tries and 3 sends an hour are assumptions. A database-backed design is also valid.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://redis.io/docs/latest/commands/expire/">Redis docs, EXPIRE</a>; <a href="https://redis.io/docs/latest/commands/incr/">Redis docs, INCR</a>; <a href="https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html">OWASP, Authentication Cheat Sheet</a>. This is a common approach, not a claim about any company's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-23-parking-finder" data-topic="Parking finder" data-domain="Geo &amp; location" data-date="2026-12-23" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
