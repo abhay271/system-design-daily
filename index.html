@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-25-food-ordering"><time datetime="2026-12-25">2026-12-25</time><span>Food ordering: an idempotency key stops double orders, a queue alerts the restaurant</span></a></li>
         <li><a href="#2026-12-24-otp-service"><time datetime="2026-12-24">2026-12-24</time><span>OTP verification: a self-expiring Redis code, with counters that cap texts and guesses</span></a></li>
         <li><a href="#2026-12-23-parking-finder"><time datetime="2026-12-23">2026-12-23</time><span>Parking finder: geohash squares find lots fast, a queue and atomic counter keep free spaces right</span></a></li>
         <li><a href="#2026-12-22-shared-todo-list"><time datetime="2026-12-22">2026-12-22</time><span>Shared to-do list: pub/sub carries changes between servers, a version check stops lost edits</span></a></li>
@@ -486,6 +487,280 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-25-food-ordering" data-topic="Food ordering" data-domain="Queues &amp; async jobs" data-date="2026-12-25" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Queues &amp; async jobs</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-25">25 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design a food ordering app</h2>
+        <p class="lede">You open a pizza place's menu, tap "order", and the shop's tablet beeps. Later the app says "accepted". The tricky parts: a double tap must not make two pizzas, and the shop must never miss an order, even if its tablet is slow.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-25-food-ordering-sec-functional">Features</a>
+          <a href="#2026-12-25-food-ordering-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-25-food-ordering-sec-entities">Entities</a>
+          <a href="#2026-12-25-food-ordering-sec-api">API</a>
+          <a href="#2026-12-25-food-ordering-sec-hld">Design</a>
+          <a href="#2026-12-25-food-ordering-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-25-food-ordering-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">7 terms used below</span></summary>
+          <dl>
+            <div><dt>Idempotency key</dt><dd>A random id the app attaches to one checkout. Sending the same key twice means "same request", so the server does it only once.</dd></div>
+            <div><dt>Queue</dt><dd>A waiting line for jobs. The sender drops one in and moves on, and another program takes it out later.</dd></div>
+            <div><dt>Worker</dt><dd>A background program that takes jobs off a queue and does them.</dd></div>
+            <div><dt>Polling</dt><dd>The app asks "any news?" every few seconds, instead of the server pushing news.</dd></div>
+            <div><dt>Cache</dt><dd>A fast store holding a copy of data that is slow to fetch, so most requests skip the database.</dd></div>
+            <div><dt>TTL</dt><dd>"Time to live". A saved item deletes itself when its timer runs out.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-25-food-ordering-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>See a restaurant's menu.</li>
+            <li>Place an order.</li>
+            <li>The restaurant accepts or rejects it.</li>
+            <li>The customer sees the order's status.</li>
+          </ul>
+          <p class="out">Out of scope: payments, delivery drivers, restaurant sign-up.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-25-food-ordering-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>No duplicate orders.</strong> Phones retry on bad networks and people double tap, and nobody wants two dinners.</li>
+            <li><strong>Fast menus.</strong> Many more people browse than order, and menus rarely change.</li>
+            <li><strong>No lost orders.</strong> A saved order must reach the restaurant, even if alerting it is slow or fails.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-25-food-ordering-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Menu item:</strong> a dish with a name, price and restaurant.</li>
+            <li><strong>Order:</strong> who ordered, from where, the items with prices, a total and a status (new, accepted, rejected).</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-25-food-ordering-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/menus/{restaurant_id}</code></div>
+              <p>Returns the menu. An unknown restaurant gets 404 Not Found.</p>
+              <div class="io">
+                <div><span class="io-l">Request</span><pre>(no body)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "items": [
+  { "item_id": "i7",
+    "name": "Margherita",
+    "price": 9.5 } ] }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/orders</code></div>
+              <p>Places an order. The user comes from the auth token. The app sends an <dfn class="term" title="A random id the app attaches to one checkout. Sending the same key twice means the same request, so the server does it only once.">idempotency key</dfn> in a header. Prices are never sent: the server reads them. An item not on the menu gets 400 Bad Request.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>Idempotency-Key: 9f2c...
+{ "restaurant_id": "r1",
+  "items": [
+    { "item_id": "i7", "qty": 2 } ] }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "order_id": "o42",
+  "status": "new",
+  "total": 19.0 }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method patch">PATCH</span><code>/orders/{order_id}</code></div>
+              <p>The restaurant accepts or rejects. Only that restaurant's staff may; others get 403 Forbidden. Changing a finished order gets 409 Conflict.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "status": "accepted" }</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "order_id": "o42",
+  "status": "accepted" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/orders/{order_id}</code></div>
+              <p>Returns the status. Only the customer who ordered it may ask.</p>
+              <div class="io">
+                <div><span class="io-l">Request</span><pre>(no body)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "order_id": "o42",
+  "status": "accepted" }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-25-food-ordering-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 10 million menu views and 500,000 orders a day (assumptions). That is about 120 views and 6 orders a second. A 10x dinner rush is easy for one database, so no sharding. Requests go to identical app servers that keep no data, behind a load balancer.</p>
+            <h4>1. See the menu</h4>
+            <p>The server reads the restaurant's items from the database by restaurant id and returns them.</p>
+            <h4>2. Place an order</h4>
+            <p>The server loads the real prices, adds up the total, gives the order a random UUID and saves it with status "new". Then it drops an alert job on a <dfn class="term" title="A waiting line for jobs. The sender drops one in and moves on, and another program takes it out later.">queue</dfn> and answers at once. A <dfn class="term" title="A background program that takes jobs off a queue and does them.">worker</dfn> takes the job and pushes an alert to the restaurant's tablet, so a slow tablet never slows the customer.</p>
+            <h4>3. Accept, reject and track</h4>
+            <p>The restaurant's app calls PATCH to set the status. The customer's app uses <dfn class="term" title="The app asks any news every few seconds, instead of the server pushing news.">polling</dfn>: it calls GET every 10 seconds.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: orders</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>order_id</td><td>UUID</td><td>primary key</td></tr>
+                  <tr><td>user_id, idem_key</td><td>text</td><td>unique together</td></tr>
+                  <tr><td>restaurant_id, status</td><td>text</td><td>new, accepted, rejected</td></tr>
+                  <tr><td>items, total</td><td>JSON, number</td><td>prices copied at order time</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: menu_items</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>item_id</td><td>text</td><td>primary key</td></tr>
+                  <tr><td>restaurant_id</td><td>text</td><td>index: the menu query</td></tr>
+                  <tr><td>name, price</td><td>text, number</td><td></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple food ordering. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 320" role="img" aria-labelledby="2026-12-25-food-ordering-d1-t 2026-12-25-food-ordering-d1-d">
+                <title id="2026-12-25-food-ordering-d1-t">Simple food ordering</title>
+                <desc id="2026-12-25-food-ordering-d1-d">A client asks one app server for menus, places orders and checks status. The app server reads menus and saves orders in a database. A sign shows the orders table and its key.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="80" width="70" height="60"/><text class="d-text" x="45" y="116" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M80 110H180"/><path class="d-arrow" d="M174 104L182 110L174 116Z"/><path class="d-arrow" d="M86 104L78 110L86 116Z"/><text class="d-label" style="--i:1" x="130" y="98" text-anchor="middle">1 menu, order</text>
+<g class="d-node cmd" style="--i:2"><rect x="180" y="55" width="190" height="110"/><text class="d-text" x="275" y="83" text-anchor="middle">App server</text><text class="d-item" x="192" y="111">- show the menu</text><text class="d-item" x="192" y="131">- save the order</text><text class="d-item" x="192" y="151">- show its status</text></g>
+<path class="d-edge" style="--i:3" d="M370 110H470"/><path class="d-arrow" d="M464 104L472 110L464 116Z"/><path class="d-arrow" d="M376 104L368 110L376 116Z"/><text class="d-label" style="--i:3" x="420" y="98" text-anchor="middle">2 read, save</text>
+<g class="d-node chest" style="--i:4"><rect x="470" y="80" width="150" height="60"/><text class="d-text" x="545" y="116" text-anchor="middle">Database</text></g>
+<path class="d-line" style="--i:4" d="M545 140V165"/>
+<g class="d-note" style="--i:4"><rect x="450" y="165" width="190" height="130"/><text class="d-note-t" x="462" y="187">orders, menu_items</text><text class="d-mono" x="462" y="209">order_id  PK</text><text class="d-mono" x="462" y="227">status, total</text><text class="d-mono" x="462" y="245">item_id  PK</text><text class="d-mono" x="462" y="263">restaurant_id  index</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.5;1" calcMode="linear" path="M80 110H470"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.48;.5;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = a request reaching the app server, which reads menus and saves orders in the database.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why a queue for the alert?</strong> Pushing to a tablet can be slow or fail, so the order succeeds first and the alert retries later.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-25-food-ordering-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we stop duplicate orders?</h4>
+            <p>A retry after a timeout looks exactly like a new order.</p>
+            <ol class="options">
+              <li><strong>Disable the button after a tap.</strong> Helps, but a retry after a timeout still slips through.</li>
+              <li><strong>Reject a similar order from the last minute.</strong> It guesses, and it blocks a real second order.</li>
+              <li class="pick"><strong>Idempotency key.</strong><span class="pick-tag">Pick</span> The server can tell a retry from a new order.</li>
+            </ol>
+            <p>The app makes one key per checkout and reuses it on every retry. The orders table has a unique rule on (user_id, idem_key). A repeat finds the saved order and returns it with 200 OK. If two copies arrive at the same moment, the unique rule lets only one insert win. Orders must never be stale.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do we keep menus fast?</h4>
+            <p>Menus are read about 20 times as often as orders are placed, and they rarely change.</p>
+            <ol class="options">
+              <li><strong>Read the database every time.</strong> Simple, but reads compete with order writes.</li>
+              <li><strong>Copy menus in each app server's memory.</strong> Each copy goes stale at a different moment.</li>
+              <li class="pick"><strong>Shared <dfn class="term" title="A fast store holding a copy of data that is slow to fetch, so most requests skip the database.">cache</dfn>.</strong><span class="pick-tag">Pick</span> One copy for every server, with a clear way to refresh it.</li>
+            </ol>
+            <p>The menu service checks the cache first (key: restaurant id, value: the menu). On a miss it reads the database and saves the result with a <dfn class="term" title="Time to live. A saved item deletes itself when its timer runs out.">TTL</dfn> of 5 minutes (an assumption). Editing a menu deletes its key. A slightly old menu is fine, since the order service checks every item against the database before saving. If the cache is down, menu reads go to the database.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added the idempotency check and the menu cache. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> routes by path. Menu reads vastly outnumber orders, so the menu service is separate and can be scaled alone. The order service saves first and then queues the alert, so a queue outage delays alerts but loses no order. The worker retries until the tablet answers, and the database keeps a standby copy.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-25-food-ordering-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final food ordering design. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 840" role="img" aria-labelledby="2026-12-25-food-ordering-d2-t 2026-12-25-food-ordering-d2-d">
+                <title id="2026-12-25-food-ordering-d2-t">Final food ordering design</title>
+                <desc id="2026-12-25-food-ordering-d2-d">A client goes through an API gateway. GET menus goes to the menu service, which checks a cache first and reads the database on a miss. POST orders goes to the order service, which saves the order in the database and puts an alert job on a queue. A worker takes the job and sends a push alert to the restaurant. GET and PATCH orders also go to the order service. Signs show what the cache, database and queue hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="380" width="75" height="60"/><text class="d-text" x="47" y="416" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M85 410H105"/><path class="d-arrow" d="M99 404L107 410L99 416Z"/><path class="d-arrow" d="M91 404L83 410L91 416Z"/>
+<g class="d-node" style="--i:1"><rect x="105" y="40" width="80" height="775"/><text class="d-text" x="145" y="400" text-anchor="middle">API</text><text class="d-text" x="145" y="418" text-anchor="middle">gateway</text><text class="d-item" x="113" y="446">- one door</text><text class="d-item" x="113" y="466">- by path</text></g>
+<path class="d-edge" style="--i:2" d="M185 100H345"/><path class="d-arrow" d="M339 94L347 100L339 106Z"/><path class="d-arrow" d="M191 94L183 100L191 106Z"/><text class="d-label" style="--i:2" x="265" y="88" text-anchor="middle">GET /menus/{id}</text>
+<g class="d-node cmd" style="--i:3"><rect x="345" y="40" width="170" height="135"/><text class="d-text" x="430" y="68" text-anchor="middle">Menu</text><text class="d-text" x="430" y="86" text-anchor="middle">service</text><text class="d-item" x="357" y="114">- check cache first</text><text class="d-item" x="357" y="134">- on miss, read DB</text><text class="d-item" x="357" y="154">- cache it for 5 min</text></g>
+<path class="d-edge" style="--i:4" d="M515 100H620"/><path class="d-arrow" d="M614 94L622 100L614 106Z"/><path class="d-arrow" d="M521 94L513 100L521 106Z"/><text class="d-label" style="--i:4" x="567" y="88" text-anchor="middle">1 check first</text>
+<g class="d-node gem" style="--i:5"><rect x="620" y="60" width="130" height="100"/><text class="d-text" x="685" y="88" text-anchor="middle">Cache</text><text class="d-item" x="630" y="116">- hot menus</text><text class="d-item" x="630" y="136">- expire in 5 min</text></g>
+<path class="d-line" style="--i:5" d="M685 160V175"/>
+<g class="d-note" style="--i:5"><rect x="590" y="175" width="160" height="110"/><text class="d-note-t" x="602" y="197">menu cache</text><text class="d-mono" x="602" y="219">menu:{rest_id}</text><text class="d-mono" x="602" y="237">-> menu JSON</text><text class="d-mono" x="602" y="255">TTL 5 min</text></g>
+<path class="d-edge" style="--i:6" d="M515 150H565V350H620"/><path class="d-arrow" d="M614 344L622 350L614 356Z"/><text class="d-label" style="--i:6" x="575" y="312">2 on miss</text>
+<path class="d-edge accent" style="--i:7" d="M185 250H345"/><path class="d-arrow accent" d="M339 244L347 250L339 256Z"/><path class="d-arrow accent" d="M191 244L183 250L191 256Z"/><text class="d-label" style="--i:7" x="265" y="238" text-anchor="middle">POST /orders</text>
+<path class="d-edge" style="--i:8" d="M185 305H345"/><path class="d-arrow" d="M339 299L347 305L339 311Z"/><path class="d-arrow" d="M191 299L183 305L191 311Z"/><text class="d-label" style="--i:8" x="265" y="293" text-anchor="middle">GET /orders/{id}</text>
+<path class="d-edge" style="--i:9" d="M185 360H345"/><path class="d-arrow" d="M339 354L347 360L339 366Z"/><path class="d-arrow" d="M191 354L183 360L191 366Z"/><text class="d-label" style="--i:9" x="265" y="348" text-anchor="middle">PATCH /orders/{id}</text>
+<g class="d-node cmd" style="--i:10"><rect x="345" y="215" width="170" height="170"/><text class="d-text" x="430" y="243" text-anchor="middle">Order</text><text class="d-text" x="430" y="261" text-anchor="middle">service</text><text class="d-item" x="357" y="289">- skip repeat keys</text><text class="d-item" x="357" y="309">- price it, save order</text><text class="d-item" x="357" y="329">- queue an alert job</text><text class="d-item" x="357" y="349">- show or set status</text></g>
+<path class="d-edge accent" style="--i:11" d="M515 375H620"/><path class="d-arrow accent" d="M614 369L622 375L614 381Z"/><path class="d-arrow accent" d="M521 369L513 375L521 381Z"/><text class="d-label" style="--i:11" x="567" y="396" text-anchor="middle">1 save order</text>
+<g class="d-node chest" style="--i:12"><rect x="620" y="330" width="130" height="90"/><text class="d-text" x="685" y="358" text-anchor="middle">Database</text><text class="d-item" x="630" y="386">- orders, menus</text><text class="d-item" x="630" y="406">- standby copy</text></g>
+<path class="d-line" style="--i:12" d="M685 420V435"/>
+<g class="d-note" style="--i:12"><rect x="560" y="435" width="190" height="118"/><text class="d-note-t" x="572" y="457">tables</text><text class="d-mono" x="572" y="479">orders: order_id PK</text><text class="d-mono" x="572" y="497">  (user, idem_key) uniq</text><text class="d-mono" x="572" y="515">menu_items: item_id PK</text><text class="d-mono" x="572" y="533">  restaurant_id index</text></g>
+<path class="d-edge accent" style="--i:13" d="M430 385V520"/><path class="d-arrow accent" d="M424 512L430 520L436 512Z"/><text class="d-label" style="--i:13" x="442" y="455">2 queue job</text>
+<g class="d-node furnace" style="--i:14"><rect x="345" y="520" width="170" height="90"/><text class="d-text" x="430" y="548" text-anchor="middle">Queue</text><text class="d-item" x="357" y="576">- one job per order</text><text class="d-item" x="357" y="596">- holds rush hour</text></g>
+<path class="d-line" style="--i:14" d="M515 595H535"/>
+<g class="d-note" style="--i:14"><rect x="535" y="575" width="190" height="100"/><text class="d-note-t" x="547" y="597">alert job</text><text class="d-mono" x="547" y="619">order_id  UUID</text><text class="d-mono" x="547" y="637">restaurant_id</text><text class="d-mono" x="547" y="655">message text</text></g>
+<path class="d-edge accent" style="--i:15" d="M430 610V690"/><path class="d-arrow accent" d="M424 682L430 690L436 682Z"/><text class="d-label" style="--i:15" x="442" y="655">3 take job</text>
+<g class="d-node furnace" style="--i:16"><rect x="345" y="690" width="170" height="125"/><text class="d-text" x="430" y="718" text-anchor="middle">Worker</text><text class="d-item" x="357" y="746">- build the alert</text><text class="d-item" x="357" y="766">- call push service</text><text class="d-item" x="357" y="786">- retry if it fails</text></g>
+<path class="d-edge accent" style="--i:17" d="M515 750H620"/><path class="d-arrow accent" d="M614 744L622 750L614 756Z"/><text class="d-label" style="--i:17" x="567" y="738" text-anchor="middle">4 send alert</text>
+<g class="d-node" style="--i:18"><rect x="620" y="715" width="130" height="100"/><text class="d-text" x="685" y="743" text-anchor="middle">Push</text><text class="d-text" x="685" y="761" text-anchor="middle">service</text><text class="d-item" x="630" y="789">- pings the shop</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.45;1" calcMode="linear" path="M85 410H145V250H430V750H620"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.43;.45;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M85 410H145V100H620"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.5;.51;.89;.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = an order: saved in the database, queued, then a worker alerts the restaurant. Cyan = a menu read: the cache first, the database only on a miss.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>A sweep job that re-queues orders still marked "new" after a few minutes.</li>
+              <li>WebSockets, so status changes arrive instantly instead of by polling.</li>
+              <li>A read replica for order-status reads at peak.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-25-food-ordering-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>What if the restaurant never answers?</dt><dd>A timer marks it "expired" and tells the customer.</dd></div>
+            <div><dt>Why does the server read prices, not the app?</dt><dd>A modified app could send any price.</dd></div>
+            <div><dt>What if the same alert job runs twice?</dt><dd>Harmless: it carries the order id, so the tablet shows one order.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Trusting the price or user id sent by the app.</li>
+            <li>Sending the alert inside the order request, so a slow tablet blocks the customer.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Say "what if this request is sent twice?" about every write.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>The traffic numbers and the 5-minute TTL are assumptions. WebSockets for status are also valid.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: <a href="https://www.hellointerview.com/learn/system-design/in-a-hurry/delivery">Hello Interview, delivery framework</a>; <a href="https://docs.stripe.com/api/idempotent_requests">Stripe docs, idempotent requests</a>; <a href="https://redis.io/docs/latest/commands/expire/">Redis docs, EXPIRE</a>; <a href="https://aws.amazon.com/what-is/message-queue/">AWS, what is a message queue</a>. This is a common approach, not a claim about any company's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-24-otp-service" data-topic="OTP verification" data-domain="Counters &amp; limits" data-date="2026-12-24" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
