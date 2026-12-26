@@ -420,6 +420,7 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
       <h2><svg viewBox="0 0 12 12" aria-hidden="true"><path fill="#7A4A2A" d="M0 2h12v9H0z"/><path fill="#A86A3C" d="M1 3h10v3H1zM1 7h10v3H1z"/><path fill="#E9B526" d="M5 5h2v3H5z"/><path fill="#4A2C18" d="M0 6h5v1H0zM7 6h5v1H7z"/></svg>Archive</h2>
       <ol class="toc">
         <!-- TOC -->
+        <li><a href="#2026-12-26-document-search"><time datetime="2026-12-26">2026-12-26</time><span>Document search: an inverted index finds words fast, a queue and worker keep it fresh</span></a></li>
         <li><a href="#2026-12-25-food-ordering"><time datetime="2026-12-25">2026-12-25</time><span>Food ordering: an idempotency key stops double orders, a queue alerts the restaurant</span></a></li>
         <li><a href="#2026-12-24-otp-service"><time datetime="2026-12-24">2026-12-24</time><span>OTP verification: a self-expiring Redis code, with counters that cap texts and guesses</span></a></li>
         <li><a href="#2026-12-23-parking-finder"><time datetime="2026-12-23">2026-12-23</time><span>Parking finder: geohash squares find lots fast, a queue and atomic counter keep free spaces right</span></a></li>
@@ -487,6 +488,255 @@ dfn.term{font-style:normal;border-bottom:2px dotted var(--accent);cursor:help}
 
   <main id="entries" tabindex="-1">
     <!-- ENTRIES -->
+    <article class="entry" id="2026-12-26-document-search" data-topic="Document search" data-domain="Search" data-date="2026-12-26" data-level="2">
+      <header class="entry-head">
+        <div class="entry-meta">
+          <span class="chip">Search</span>
+          <span class="level" title="Difficulty: level 2 of 3">Lv 2</span>
+          <time datetime="2026-12-26">26 Dec 2026</time>
+          <span class="read"><span class="read-time">4</span> min read</span>
+        </div>
+        <h2 class="entry-title">Design document search</h2>
+        <p class="lede">You type "tax invoice" into the search box of a notes app and your own matching notes appear in a blink, even if you have thousands. The idea: find words without reading every document.</p>
+        <nav class="steps" aria-label="Sections of this design">
+          <a href="#2026-12-26-document-search-sec-functional">Features</a>
+          <a href="#2026-12-26-document-search-sec-nonfunctional">Qualities</a>
+          <a href="#2026-12-26-document-search-sec-entities">Entities</a>
+          <a href="#2026-12-26-document-search-sec-api">API</a>
+          <a href="#2026-12-26-document-search-sec-hld">Design</a>
+          <a href="#2026-12-26-document-search-sec-deepdives">Deep dives</a>
+          <a href="#2026-12-26-document-search-sec-tips">Tips</a>
+        </nav>
+      </header>
+
+      <div class="prose">
+        <details class="legend">
+          <summary>Legend <span class="hint">6 terms used below</span></summary>
+          <dl>
+            <div><dt>Cursor</dt><dd>A bookmark the server returns with one page of results. Send it back to get the next page.</dd></div>
+            <div><dt>Inverted index</dt><dd>A list that maps each word to the documents containing it, like the index at the back of a textbook.</dd></div>
+            <div><dt>Queue</dt><dd>A waiting line for jobs. The sender drops one in and moves on, and another program takes it out later.</dd></div>
+            <div><dt>Worker</dt><dd>A background program that takes jobs off a queue and does them.</dd></div>
+            <div><dt>Eventual consistency</dt><dd>Two copies of data may disagree for a few seconds, but they end up the same.</dd></div>
+            <div><dt>API gateway</dt><dd>The single front door that sends each request to the right service.</dd></div>
+          </dl>
+        </details>
+
+        <section class="sec reveal" id="2026-12-26-document-search-sec-functional">
+          <h3>Functional requirements</h3>
+          <ul class="reqs">
+            <li>Save a text document.</li>
+            <li>Search your own documents by words.</li>
+            <li>Open a document from the results.</li>
+          </ul>
+          <p class="out">Out of scope: sharing, PDFs and images, typo correction.</p>
+        </section>
+
+        <section class="sec reveal" id="2026-12-26-document-search-sec-nonfunctional">
+          <h3>Non-functional requirements</h3>
+          <ul class="reqs nfr">
+            <li><strong>Fast search.</strong> People search far more often than they save, and expect answers instantly.</li>
+            <li><strong>Private results.</strong> Nobody may ever see another person's documents.</li>
+            <li><strong>Fresh enough.</strong> A new document should be searchable within seconds, not days.</li>
+            <li><strong>No lost documents.</strong> A saved document must survive even if search breaks.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-26-document-search-sec-entities">
+          <h3>Core entities</h3>
+          <ul class="entities">
+            <li><strong>Document:</strong> an id, an owner, a title, a body and the time it was last changed.</li>
+            <li><strong>Search entry:</strong> a searchable copy of a document: its words, owner and a short preview.</li>
+          </ul>
+        </section>
+
+        <section class="sec reveal" id="2026-12-26-document-search-sec-api">
+          <h3>API design</h3>
+          <div class="api-list">
+            <div class="api">
+              <div class="api-sig"><span class="method">POST</span><code>/docs</code></div>
+              <p>Saves a document for the user in the auth token. A body over 1 MB (an assumed limit) gets 413 Payload Too Large.</p>
+              <div class="io">
+                <div><span class="io-l">Request body</span><pre>{ "title": "Tax 2026",
+  "body": "Invoice from..." }</pre></div>
+                <div><span class="io-l">Response 201 Created</span><pre>{ "doc_id": "d42",
+  "title": "Tax 2026" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/search?q=tax invoice&amp;cursor=...</code></div>
+              <p>Returns one page of matches, best first, plus a <dfn class="term" title="A bookmark the server returns with one page of results. Send it back to get the next page.">cursor</dfn> for the next page. An empty q gets 400 Bad Request, and too many searches in a minute get 429 Too Many Requests.</p>
+              <div class="io">
+                <div><span class="io-l">Request</span><pre>(no body)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "results": [
+  { "doc_id": "d42",
+    "title": "Tax 2026",
+    "preview": "Invoice from..." } ],
+  "next_cursor": "c7" }</pre></div>
+              </div>
+            </div>
+            <div class="api">
+              <div class="api-sig"><span class="method get">GET</span><code>/docs/{doc_id}</code></div>
+              <p>Returns the full document. Someone else's document gets 404 Not Found, the same as a missing one, so ids never leak.</p>
+              <div class="io">
+                <div><span class="io-l">Request</span><pre>(no body)</pre></div>
+                <div><span class="io-l">Response 200 OK</span><pre>{ "doc_id": "d42",
+  "title": "Tax 2026",
+  "body": "Invoice from..." }</pre></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="sec" id="2026-12-26-document-search-sec-hld">
+          <h3>High-level design</h3>
+          <div class="reveal">
+            <p>Assume 1 million users with 50 documents each, 200,000 saves a day and 5 million searches a day (assumptions). That is about 2 saves and 60 searches a second. One database handles the saves, so the hard part is search. Requests go to identical app servers that keep no data, behind a load balancer.</p>
+            <h4>1. Save a document</h4>
+            <p>The server makes a random UUID as the doc_id and saves one row in the database. This row is the source of truth.</p>
+            <h4>2. Search</h4>
+            <p>A database cannot find a word inside a body without reading every row. So we keep a second store, a search index, built on an <dfn class="term" title="A list that maps each word to the documents containing it, like the index at the back of a textbook.">inverted index</dfn>: for each word, the list of documents containing it. Searching "tax invoice" fetches both lists, keeps the documents in both, and ranks them by how well they match. Each entry also holds the owner id, title and a preview. The token's user id is added to every query as a filter, so nobody sees another's results.</p>
+            <h4>3. Open a document</h4>
+            <p>The server reads the row by doc_id and checks the owner.</p>
+            <div class="table-scroll">
+              <table class="schema">
+                <caption>Table: docs</caption>
+                <thead><tr><th>Column</th><th>Type</th><th>Note</th></tr></thead>
+                <tbody>
+                  <tr><td>doc_id</td><td>UUID</td><td>primary key</td></tr>
+                  <tr><td>owner_id</td><td>text</td><td>index: list my documents</td></tr>
+                  <tr><td>title, body</td><td>text</td><td>body up to 1 MB</td></tr>
+                  <tr><td>updated_at</td><td>timestamp</td><td></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <figure class="diagram-fig">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: simple document search. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 270" role="img" aria-labelledby="2026-12-26-document-search-d1-t 2026-12-26-document-search-d1-d">
+                <title id="2026-12-26-document-search-d1-t">Simple document search</title>
+                <desc id="2026-12-26-document-search-d1-d">A client sends saves and searches to one app server. The app server saves documents in a database and adds their words to a search index. Signs show the docs table and the search index.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="100" width="70" height="60"/><text class="d-text" x="45" y="136" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M80 130H180"/><path class="d-arrow" d="M174 124L182 130L174 136Z"/><path class="d-arrow" d="M86 124L78 130L86 136Z"/><text class="d-label" style="--i:1" x="130" y="118" text-anchor="middle">1 save, search</text>
+<g class="d-node cmd" style="--i:2"><rect x="180" y="30" width="190" height="200"/><text class="d-text" x="275" y="58" text-anchor="middle">App server</text><text class="d-item" x="192" y="86">- save the doc</text><text class="d-item" x="192" y="106">- add its words</text><text class="d-item" x="192" y="126">  to the index</text><text class="d-item" x="192" y="146">- search the index</text><text class="d-item" x="192" y="166">- open a doc</text></g>
+<path class="d-edge" style="--i:3" d="M370 60H440"/><path class="d-arrow" d="M434 54L442 60L434 66Z"/><path class="d-arrow" d="M376 54L368 60L376 66Z"/><text class="d-label" style="--i:3" x="405" y="48" text-anchor="middle">2 save</text>
+<g class="d-node chest" style="--i:4"><rect x="440" y="30" width="130" height="60"/><text class="d-text" x="505" y="58" text-anchor="middle">Database</text></g>
+<path class="d-line" style="--i:4" d="M570 60H590"/><g class="d-note" style="--i:4"><rect x="590" y="30" width="160" height="100"/><text class="d-note-t" x="602" y="52">docs table</text><text class="d-mono" x="602" y="74">doc_id  PK</text><text class="d-mono" x="602" y="92">owner_id  index</text><text class="d-mono" x="602" y="110">title, body</text></g>
+<path class="d-edge" style="--i:5" d="M370 200H440"/><path class="d-arrow" d="M434 194L442 200L434 206Z"/><path class="d-arrow" d="M376 194L368 200L376 206Z"/><text class="d-label" style="--i:5" x="405" y="188" text-anchor="middle">3 index</text>
+<g class="d-node chest" style="--i:6"><rect x="440" y="170" width="130" height="60"/><text class="d-text" x="505" y="198" text-anchor="middle">Search</text><text class="d-text" x="505" y="216" text-anchor="middle">index</text></g>
+<path class="d-line" style="--i:6" d="M570 200H590"/><g class="d-note" style="--i:6"><rect x="590" y="150" width="160" height="100"/><text class="d-note-t" x="602" y="172">search index</text><text class="d-mono" x="602" y="194">word -> doc_ids</text><text class="d-mono" x="602" y="212">owner_id, title</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.5;1" calcMode="linear" path="M80 130H180V60H440"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.48;.5;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The starting point. Gold = a save reaching the app server, which writes the database and the search index.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <aside class="callout why reveal">
+            <span class="callout-label">Why</span>
+            <p><strong>Why two stores?</strong> The database is the truth. The search index is a copy shaped for finding words, and it can be rebuilt from the database if lost.</p>
+          </aside>
+        </section>
+
+        <section class="sec" id="2026-12-26-document-search-sec-deepdives">
+          <h3>Deep dives</h3>
+          <div class="dive reveal">
+            <h4>How do we search words fast?</h4>
+            <p>With 50 million documents, we cannot read them all.</p>
+            <ol class="options">
+              <li><strong>Scan with LIKE '%word%'.</strong> Simple, but it reads every row, and an ordinary index cannot help.</li>
+              <li><strong>The database's built-in full-text search.</strong> Works well at small scale, but searches then compete with saves.</li>
+              <li class="pick"><strong>A search engine's inverted index.</strong><span class="pick-tag">Pick</span> Built for word lookups, ranking and previews.</li>
+            </ol>
+            <p>The search service asks the index for the user's matches only (filter on owner_id) and returns the top 10 per page. If the index is down, search returns 503 Service Unavailable, while saving and opening still work.</p>
+          </div>
+
+          <div class="dive reveal">
+            <h4>How do new documents reach the index?</h4>
+            <p>Saves must stay fast, yet new documents must become searchable within seconds.</p>
+            <ol class="options">
+              <li><strong>Write the database and the index in one request.</strong> Slow, and if the index is down the two disagree.</li>
+              <li><strong>Rebuild the index every night.</strong> Simple, but a new document is missing for up to a day.</li>
+              <li class="pick"><strong>Queue plus worker.</strong><span class="pick-tag">Pick</span> The save returns at once and indexing happens just after.</li>
+            </ol>
+            <p>After saving the row, the doc service puts a small job (doc_id, owner_id, save or delete) on a <dfn class="term" title="A waiting line for jobs. The sender drops one in and moves on, and another program takes it out later.">queue</dfn>. A <dfn class="term" title="A background program that takes jobs off a queue and does them.">worker</dfn> reads the document from the database and writes the index entry, retrying on failure. Running a job twice is harmless: the entry is keyed by doc_id. Search is <dfn class="term" title="Two copies of data may disagree for a few seconds, but they end up the same.">eventually consistent</dfn>: a new document may show up a few seconds late. Opening a document reads the database, so it is always current.</p>
+          </div>
+
+          <div class="reveal">
+            <h4>Final design</h4>
+            <p>The dives added the search index, the queue and the worker. An <dfn class="term" title="The single front door that sends each request to the right service.">API gateway</dfn> routes by path. Searches outnumber saves about 30 to 1, so the search service is separate and can be scaled alone, and it touches only the index. The doc service owns the database, which keeps a standby copy.</p>
+          </div>
+
+          <figure class="diagram-fig" id="2026-12-26-document-search-final">
+            <div class="diagram-scroll" tabindex="0" role="group" aria-label="Diagram: the final document search design. Scrollable on small screens.">
+              <svg class="diagram" viewBox="0 0 760 860" role="img" aria-labelledby="2026-12-26-document-search-d2-t 2026-12-26-document-search-d2-d">
+                <title id="2026-12-26-document-search-d2-t">Final document search design</title>
+                <desc id="2026-12-26-document-search-d2-d">A client goes through an API gateway. POST docs and GET docs go to the doc service, which saves rows in the database and puts an index job on a queue. An indexer worker takes the job, reads the document from the database and adds its words to the search index. GET search goes to the search service, which asks the search index for the owner's matches. Signs show what the database, queue and index hold.</desc>
+<g class="d-node grass" style="--i:0"><rect x="10" y="380" width="75" height="60"/><text class="d-text" x="47" y="416" text-anchor="middle">Client</text></g>
+<path class="d-edge" style="--i:1" d="M85 410H105"/><path class="d-arrow" d="M99 404L107 410L99 416Z"/><path class="d-arrow" d="M91 404L83 410L91 416Z"/>
+<g class="d-node" style="--i:1"><rect x="105" y="40" width="80" height="795"/><text class="d-text" x="145" y="400" text-anchor="middle">API</text><text class="d-text" x="145" y="418" text-anchor="middle">gateway</text><text class="d-item" x="113" y="446">- one door</text><text class="d-item" x="113" y="466">- by path</text></g>
+<path class="d-edge" style="--i:2" d="M185 100H345"/><path class="d-arrow" d="M339 94L347 100L339 106Z"/><path class="d-arrow" d="M191 94L183 100L191 106Z"/><text class="d-label" style="--i:2" x="265" y="88" text-anchor="middle">POST /docs</text>
+<path class="d-edge" style="--i:2" d="M185 155H345"/><path class="d-arrow" d="M339 149L347 155L339 161Z"/><path class="d-arrow" d="M191 149L183 155L191 161Z"/><text class="d-label" style="--i:2" x="265" y="143" text-anchor="middle">GET /docs/{id}</text>
+<g class="d-node cmd" style="--i:3"><rect x="345" y="40" width="170" height="160"/><text class="d-text" x="430" y="68" text-anchor="middle">Doc</text><text class="d-text" x="430" y="86" text-anchor="middle">service</text><text class="d-item" x="357" y="114">- make id, save doc</text><text class="d-item" x="357" y="134">- queue an index job</text><text class="d-item" x="357" y="154">- open doc if owner</text></g>
+<path class="d-edge accent" style="--i:4" d="M515 100H620"/><path class="d-arrow accent" d="M614 94L622 100L614 106Z"/><path class="d-arrow accent" d="M521 94L513 100L521 106Z"/><text class="d-label" style="--i:4" x="567" y="88" text-anchor="middle">1 save, open</text>
+<g class="d-node chest" style="--i:5"><rect x="620" y="60" width="130" height="100"/><text class="d-text" x="685" y="88" text-anchor="middle">Database</text><text class="d-item" x="632" y="116">- source of truth</text><text class="d-item" x="632" y="136">- standby copy</text></g>
+<path class="d-line" style="--i:5" d="M685 160V175"/><g class="d-note" style="--i:5"><rect x="600" y="175" width="150" height="125"/><text class="d-note-t" x="612" y="197">docs table</text><text class="d-mono" x="612" y="219">doc_id  PK</text><text class="d-mono" x="612" y="237">owner_id  index</text><text class="d-mono" x="612" y="255">title, body</text><text class="d-mono" x="612" y="273">updated_at</text></g>
+<path class="d-edge accent" style="--i:6" d="M430 200V270"/><path class="d-arrow accent" d="M424 262L430 270L436 262Z"/><text class="d-label" style="--i:6" x="442" y="240" text-anchor="start">2 queue job</text>
+<g class="d-node furnace" style="--i:7"><rect x="345" y="270" width="170" height="90"/><text class="d-text" x="430" y="298" text-anchor="middle">Queue</text><text class="d-item" x="357" y="326">- one job per save</text><text class="d-item" x="357" y="346">- retries until done</text></g>
+<path class="d-line" style="--i:7" d="M345 315H335"/><g class="d-note" style="--i:7"><rect x="195" y="275" width="140" height="100"/><text class="d-note-t" x="207" y="297">index job</text><text class="d-mono" x="207" y="319">doc_id  UUID</text><text class="d-mono" x="207" y="337">owner_id</text><text class="d-mono" x="207" y="355">action  save|del</text></g>
+<path class="d-edge accent" style="--i:8" d="M430 360V430"/><path class="d-arrow accent" d="M424 422L430 430L436 422Z"/><text class="d-label" style="--i:8" x="442" y="400" text-anchor="start">3 take job</text>
+<g class="d-node furnace" style="--i:9"><rect x="345" y="430" width="170" height="125"/><text class="d-text" x="430" y="458" text-anchor="middle">Indexer</text><text class="d-item" x="357" y="486">- load doc from DB</text><text class="d-item" x="357" y="506">- split into words</text><text class="d-item" x="357" y="526">- update the index</text></g>
+<path class="d-edge" style="--i:10" d="M515 470H570V140H620"/><path class="d-arrow" d="M521 464L513 470L521 476Z"/><path class="d-arrow" d="M614 134L622 140L614 146Z"/><text class="d-label" style="--i:10" x="578" y="345" text-anchor="start">4 read doc</text>
+<path class="d-edge accent" style="--i:11" d="M515 520H685V600"/><path class="d-arrow accent" d="M679 594L685 602L691 594Z"/><text class="d-label" style="--i:11" x="567" y="508" text-anchor="middle">5 add words</text>
+<path class="d-edge" style="--i:12" d="M185 660H345"/><path class="d-arrow" d="M339 654L347 660L339 666Z"/><path class="d-arrow" d="M191 654L183 660L191 666Z"/><text class="d-label" style="--i:12" x="265" y="648" text-anchor="middle">GET /search</text>
+<g class="d-node cmd" style="--i:13"><rect x="345" y="600" width="170" height="145"/><text class="d-text" x="430" y="628" text-anchor="middle">Search</text><text class="d-text" x="430" y="646" text-anchor="middle">service</text><text class="d-item" x="357" y="674">- filter by owner</text><text class="d-item" x="357" y="694">- ask the index</text><text class="d-item" x="357" y="714">- return top 10</text></g>
+<path class="d-edge" style="--i:14" d="M515 650H620"/><path class="d-arrow" d="M614 644L622 650L614 656Z"/><path class="d-arrow" d="M521 644L513 650L521 656Z"/><text class="d-label" style="--i:14" x="567" y="638" text-anchor="middle">1 find words</text>
+<g class="d-node chest" style="--i:15"><rect x="620" y="600" width="130" height="100"/><text class="d-text" x="685" y="628" text-anchor="middle">Search index</text><text class="d-item" x="632" y="656">- word -> docs</text><text class="d-item" x="632" y="676">- ranks matches</text></g>
+<path class="d-line" style="--i:15" d="M685 700V715"/><g class="d-note" style="--i:15"><rect x="600" y="715" width="150" height="110"/><text class="d-note-t" x="612" y="737">inverted index</text><text class="d-mono" x="612" y="759">word -> doc_ids</text><text class="d-mono" x="612" y="777">owner_id filter</text><text class="d-mono" x="612" y="795">title, preview</text></g>
+<rect class="d-packet" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;1;1" keyTimes="0;0.45;1" calcMode="linear" path="M85 410H145V100H430V520H685V600"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;1;1;0;0" keyTimes="0;.02;.43;.45;1"/></rect>
+<rect class="d-packet alt" x="-6" y="-6" width="12" height="12" opacity="0"><animateMotion dur="8s" begin="1.6s" repeatCount="indefinite" keyPoints="0;0;1;1" keyTimes="0;0.5;0.9;1" calcMode="linear" path="M85 410H145V660H620"/><animate attributeName="opacity" dur="8s" begin="1.6s" repeatCount="indefinite" values="0;0;1;1;0;0" keyTimes="0;.5;.51;.89;.9;1"/></rect>
+              </svg>
+            </div>
+            <figcaption>The complete system. Gold = a save: stored in the database, queued, then indexed by a worker. Cyan = a search: the search service asks the index only.</figcaption>
+            <button class="replay" type="button" aria-label="Replay diagram animation">Replay</button>
+          </figure>
+
+          <div class="next reveal">
+            <h4>What you could add next</h4>
+            <ul class="next-list">
+              <li>A sweep job that re-queues documents missing from the index.</li>
+              <li>Typo-tolerant matching.</li>
+              <li>Split the index across machines by owner_id when one is too small.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section class="sec reveal" id="2026-12-26-document-search-sec-tips">
+          <h3>Interview tips</h3>
+          <dl class="qa">
+            <div><dt>How do you delete a document?</dt><dd>Delete the row, then queue a "delete" job for the index.</dd></div>
+            <div><dt>How are results ranked?</dt><dd>Documents that match more of the words, or match in the title, score higher. BM25 is a common formula.</dd></div>
+            <div><dt>What if the index is lost?</dt><dd>Re-index every row from the database, the truth.</dd></div>
+          </dl>
+          <h4>Common mistakes</h4>
+          <ul class="mistakes">
+            <li>Searching with LIKE '%word%' on millions of rows.</li>
+            <li>Forgetting the owner filter, or taking the user id from the request.</li>
+          </ul>
+          <aside class="callout tip">
+            <span class="callout-label">Interview tip</span>
+            <p>Say out loud which store is the truth and which is a copy.</p>
+          </aside>
+          <aside class="callout confidence">
+            <span class="callout-label">Confidence note</span>
+            <p>The traffic numbers and the 1 MB limit are assumptions. Database full-text search is also valid for a small app.</p>
+          </aside>
+        </section>
+
+        <p class="sources">Sources: Hello Interview, delivery framework (hellointerview.com); PostgreSQL docs, full text search; Elasticsearch docs, inverted index; Alex Xu, <em>System Design Interview</em>. This is a common approach, not a claim about any company's internals.</p>
+      </div>
+    </article>
     <article class="entry" id="2026-12-25-food-ordering" data-topic="Food ordering" data-domain="Queues &amp; async jobs" data-date="2026-12-25" data-level="2">
       <header class="entry-head">
         <div class="entry-meta">
